@@ -12,6 +12,8 @@ static const char *httpReason(int code) {
     case 400: return "400 Bad Request";
     case 404: return "404 Not Found";
     case 409: return "409 Conflict";
+    case 413: return "413 Payload Too Large";
+    case 429: return "429 Too Many Requests";
     case 500: return "500 Internal Server Error";
     case 503: return "503 Service Unavailable";
     default:  return "200 OK";

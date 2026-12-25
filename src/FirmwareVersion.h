@@ -20,7 +20,7 @@
 //    - Commit once per phase; the version string is the contract.
 // ============================================================================
 
-#define FIRMWARE_VERSION  "1.5.4"
+#define FIRMWARE_VERSION  "1.6.0"
 
 #ifndef kBoardModel
 #define kBoardModel  "Waveshare ESP32-S3 Zero (ESP32-S3)"

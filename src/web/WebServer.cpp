@@ -30,7 +30,10 @@
 #include "ApiHttp.h"
 #include "ApiLights.h"
 #include "ApiSystem.h"
+#include "ApiOta.h"
+#include "ApiGroups.h"
 #include "WebLog.h"
+#include "SpaSlot.h"
 
 extern MeshController g_mesh;   // app shell (main.cpp)
 extern HaBridge g_bridge;       // app shell (main.cpp)
@@ -291,19 +294,21 @@ static esp_err_t indexHandler(httpd_req_t *req) {
     }
   }
 
-  // 2) The SPA slot is empty — the front-end wasn't flashed (or LittleFS failed
-  //    to mount). Return a short diagnostic so this is diagnosable, not a blank
-  //    page; the REST API under /api/* is still live.
+  // 2) Both SPA slots are empty (or the mount failed) — the front-end has never
+  //    been written. Return a short diagnostic so this is diagnosable, not a
+  //    blank page; the REST API under /api/* is still live.
   const char *msg =
       "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BRMesh</title></head>"
       "<body style=\"font-family:system-ui,sans-serif;background:#111;color:#ddd;"
       "margin:3rem auto;max-width:36rem;padding:0 1rem\">"
       "<h1 style=\"font-size:1.2rem\">SPA not found</h1>"
-      "<p>LittleFS has no <code>index.html.gz</code> — the front-end wasn't flashed. "
-      "Build + flash it with:</p>"
-      "<pre style=\"background:#000;padding:.75rem;overflow:auto\">pio run --target uploadfs</pre>"
-      "<p style=\"color:#777;font-size:.85rem\">The REST API is still live — "
-      "see <code>/api/status</code>.</p></body></html>";
+      "<p>LittleFS has no <code>index.html.gz</code> — the front-end was never written. "
+      "Restore it from a build host:</p>"
+      "<pre style=\"background:#000;padding:.75rem;overflow:auto\">pio run -t buildfs\n"
+      "curl -X POST --data-binary @.pio/build/waveshare_esp32_s3_zero/littlefs.bin \\\n"
+      "  http://brmesh/api/ota/spa</pre>"
+      "<p style=\"color:#777;font-size:.85rem\">The board reboots afterwards; the REST "
+      "API is live — see <code>/api/status</code>.</p></body></html>";
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -339,13 +344,39 @@ bool webServerInit() {
   // Mount by PARTITION LABEL — the one-arg begin() picks a core-default label
   // that is not in our table (a failed mount just means / has no SPA to serve).
   // lora-relay's shape: (readOnly, path, maxOpen, label).
-  if (!LittleFS.begin(true, "/littlefs", 10, "spa_a")) {
-    LOGE("web: LittleFS mount FAILED — the SPA will NOT be served (/ shows the hint)");
-  } else {
-    LOGF("web: LittleFS up  (%lu KB total, %lu KB free)",
+  //
+  // Phase 4: two slots, A/B. The ACTIVE one (NVS flag, SpaSlot) is the normal
+  // mount. If it holds no SPA but the OTHER slot does (e.g. the active slot
+  // was wiped), fall back to the other and commit the flip — the board is
+  // always reachable at / unless BOTH slots are empty.
+  spaSeedNamespace();
+  int active = spaActiveSlot();
+  bool haveSpa = false;
+  if (LittleFS.begin(true, "/littlefs", 10, spaSlotLabel(active)))
+    haveSpa = LittleFS.exists("/index.html.gz");
+  if (!haveSpa) {
+    // Active slot is empty — try the other one (a wiped / never-written
+    // active slot must not block the working SPA).
+    const int other = active ^ 1;
+    LittleFS.end();
+    if (LittleFS.begin(true, "/littlefs", 10, spaSlotLabel(other))) {
+      haveSpa = LittleFS.exists("/index.html.gz");
+      if (haveSpa) {
+        LOGF("web: active SPA slot %s is empty — falling back to %s",
+             spaSlotLabel(active), spaSlotLabel(other));
+        active = other;
+        spaSetActiveSlot(other);   // commit: future uploads target the empty slot
+      }
+    }
+  }
+  if (haveSpa) {
+    LOGF("web: LittleFS up (%s)  (%lu KB total, %lu KB free)",
+         spaSlotLabel(active),
          (unsigned long)(LittleFS.totalBytes() / 1024),
          (unsigned long)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
     loadSpaVersion();
+  } else {
+    LOGE("web: no SPA in either slot — / shows the restore hint");
   }
 
   // lora-relay's config values.
@@ -357,6 +388,10 @@ bool webServerInit() {
   cfg.core_id = PRO_CPU_NUM;
   cfg.max_open_sockets = 12;
   cfg.lru_purge_enable = true;
+  // The OTA upload (POST /api/ota/*) does httpd_req_recv in a ~1.4 MB loop;
+  // the 5 s default per-recv timeout would abort it on any slow LAN hop.
+  // 60 s is generous without hiding a truly dead peer for long.
+  cfg.recv_wait_timeout = 60;
 
   if (httpd_start(&g_webServer, &cfg) != ESP_OK) {
     g_webServer = nullptr;
@@ -370,10 +405,12 @@ bool webServerInit() {
   if (registerRoute(g_webServer, "/ws/log", HTTP_GET, wsLogHandler, true) != ESP_OK) goto fail;
   if (!registerLightRoutes(g_webServer)) goto fail;
   if (!registerSystemRoutes(g_webServer)) goto fail;
+  if (!registerOtaRoutes(g_webServer)) goto fail;
+  if (!registerGroupRoutes(g_webServer)) goto fail;
   if (registerRoute(g_webServer, "/", HTTP_GET, indexHandler, false) != ESP_OK) goto fail;
   if (registerRoute(g_webServer, "/*", HTTP_GET, indexHandler, false) != ESP_OK) goto fail;
 
-  LOGF("web: HTTP up on :80  (SPA + /api/* + WS /ws/log)");
+  LOGF("web: HTTP up on :80  (SPA + /api/* + WS /ws/log + OTA)");
   return true;
 
 fail:

@@ -25,6 +25,9 @@
 #include <ESPmDNS.h>
 #include <ImprovWiFiBLE.h>
 
+#include <esp_ota_ops.h>
+#include <esp_err.h>
+
 #include "config.h"
 #include "MeshController.h"
 #include "HaBridge.h"
@@ -235,6 +238,34 @@ static void wifiWatchdog() {
   WiFi.begin(s.ssid.c_str(), s.pass.c_str());
 }
 
+// ============================================================================
+//  OTA rollback gate (Phase 4). After a firmware OTA the new slot boots in a
+//  PENDING state: if it never proves itself, the next reset reverts to the
+//  previous slot. So: 10 s of clean uptime (setup done, loops running) ->
+//  mark the running app valid, cancelling the pending rollback. A genuinely
+//  bad app crashes within seconds of boot — long before this fires — and the
+//  board simply comes back in the old slot. ESP_ERR_INVALID_STATE on a
+//  non-OTA boot (factory image / no pending rollback) is the normal case.
+// ============================================================================
+static void markAppValidOnce() {
+  static bool s_done = false;
+  if (s_done) return;
+  if (millis() < 10000UL) return;   // not yet stabilized
+
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  if (!running) return;
+
+  esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+  if (err == ESP_OK) {
+    LOGF("ota: app valid — rollback cancelled (partition %s)", running->label);
+  } else if (err == ESP_ERR_INVALID_STATE) {
+    LOGD("ota: not in pending state — nothing to latch (normal on a factory boot)");
+  } else {
+    LOGE("ota: mark_app_valid FAILED: %s", esp_err_to_name(err));
+  }
+  s_done = true;   // fire exactly once per boot regardless of outcome
+}
+
 void loop() {
   if (s_provisioning) {
     ledTick();
@@ -248,6 +279,9 @@ void loop() {
 
   // Network health first: a dead STA means a dead web shell + no HA later.
   wifiWatchdog();
+
+  // OTA rollback gate: latch a fresh OTA slot valid once the boot is clean.
+  markAppValidOnce();
 
   // Engine: run any queued background scan (console 'scan').
   g_mesh.loop();
