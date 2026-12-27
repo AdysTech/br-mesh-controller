@@ -40,6 +40,16 @@ void Console::banner() {
   Serial.println("  mqtt                 HA bridge status (ctrl_id, link, queue)");
   Serial.println("  showcfg              show all saved settings (passwords masked)");
   Serial.println("  set <k> <v>          save a setting — keys: name ssid pass mhost mport muser mpass mclient mname scandur");
+  Serial.println("  --- groups (one frame to a gid, not N per-bulb) ---");
+  Serial.println("  groups               list groups (name + state + members)");
+  Serial.println("  gnew <text...>       create a named group -> allocates a gid");
+  Serial.println("  gon <g>  goff <g>    group state");
+  Serial.println("  gbr <g> <0-127>      group brightness");
+  Serial.println("  grgb <g> r g b       group colour (0-255 each)");
+  Serial.println("  gct <g> <2700-6000>  group colour temp in Kelvin");
+  Serial.println("  grename <g> <text..> rename a group");
+  Serial.println("  gdel <g>             delete a group (unassigns members on air)");
+  Serial.println("  assign <n> <g>       assign light n to gid g  (g=0 unassigns)");
   Serial.println("  --------------------------");
 }
 
@@ -84,7 +94,11 @@ void Console::handle(const char* line) {
       (strcmp(argv[0], "br") == 0) || (strcmp(argv[0], "ct") == 0) ||
       (strcmp(argv[0], "rgb") == 0) || (strcmp(argv[0], "scan") == 0) ||
       (strcmp(argv[0], "raw") == 0) || (strcmp(argv[0], "rawp") == 0) ||
-      (strcmp(argv[0], "rawwake") == 0);
+      (strcmp(argv[0], "rawwake") == 0) ||
+      (strcmp(argv[0], "gon") == 0) || (strcmp(argv[0], "goff") == 0) ||
+      (strcmp(argv[0], "gbr") == 0) || (strcmp(argv[0], "grgb") == 0) ||
+      (strcmp(argv[0], "gct") == 0) || (strcmp(argv[0], "assign") == 0) ||
+      (strcmp(argv[0], "gdel") == 0);
   if (radioCmd && !mesh_.started()) {
     Serial.println("engine offline (provisioning mode) — radio command rejected");
     return;
@@ -147,6 +161,78 @@ void Console::handle(const char* line) {
   else if (strcmp(argv[0], "forget") == 0) {
     if (argc < 2) { Serial.println("usage: forget <mac|n>   (remove a light from our list + NVS; no air traffic)"); return; }
     mesh_.forget(std::string(argv[1]));
+  }
+
+  // ---- groups (one FastCon frame to a gid, not N per-bulb) ----
+  else if (strcmp(argv[0], "groups") == 0) {
+    const auto& groups = mesh_.groups();
+    if (groups.empty()) Serial.println("  (no groups)");
+    for (const auto& kv : groups)
+    {
+      if (kv.first == 0) continue;
+      const GroupInfo& g = kv.second;
+      std::vector<uint8_t> mem;
+      mesh_.groupMembers(kv.first, mem);
+      Serial.printf("  gid %d  %-16s on=%d brt=%d  [%s]",
+                    kv.first, g.name.c_str(), (int)g.on, (int)g.brightness,
+                    g.colorMode == 2 ? "ct" : (g.colorMode == 1 ? "rgb" : "--"));
+      Serial.printf("  members:");
+      for (uint8_t m : mem) Serial.printf(" #%d", m);
+      Serial.println();
+    }
+  }
+  else if (strcmp(argv[0], "gnew") == 0) {
+    if (argc < 2) { Serial.println("usage: gnew <name...>"); return; }
+    std::string nm(argv[1]);
+    for (int i = 2; i < argc; i++) nm += std::string(" ") + std::string(argv[i]);
+    uint8_t gid = 0;
+    if (mesh_.groupCreate(nm, gid)) Serial.printf("created gid %d = '%s'\n", gid, nm.c_str());
+    else Serial.println("could not create group (no free gid?)");
+  }
+  else if (strcmp(argv[0], "gon") == 0) {
+    if (argc < 2) { Serial.println("usage: gon <g>"); return; }
+    mesh_.groupState((uint8_t)atoi(argv[1]), true);
+    Serial.printf("sent group %s ON\n", argv[1]);
+  }
+  else if (strcmp(argv[0], "goff") == 0) {
+    if (argc < 2) { Serial.println("usage: goff <g>"); return; }
+    mesh_.groupState((uint8_t)atoi(argv[1]), false);
+    Serial.printf("sent group %s OFF\n", argv[1]);
+  }
+  else if (strcmp(argv[0], "gbr") == 0) {
+    if (argc < 3) { Serial.println("usage: gbr <g> <0-127>"); return; }
+    mesh_.groupBrightness((uint8_t)atoi(argv[1]), (uint8_t)atoi(argv[2]));
+    Serial.printf("sent group %s brightness=%d\n", argv[1], atoi(argv[2]));
+  }
+  else if (strcmp(argv[0], "grgb") == 0) {
+    if (argc < 5) { Serial.println("usage: grgb <g> r g b"); return; }
+    mesh_.groupRgb((uint8_t)atoi(argv[1]), (uint8_t)atoi(argv[2]), (uint8_t)atoi(argv[3]), (uint8_t)atoi(argv[4]));
+    Serial.printf("sent group %s rgb=%d,%d,%d\n", argv[1], atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+  }
+  else if (strcmp(argv[0], "gct") == 0) {
+    if (argc < 3) { Serial.println("usage: gct <g> <2700-6000>"); return; }
+    mesh_.groupColorTemp((uint8_t)atoi(argv[1]), (uint16_t)atoi(argv[2]));
+    Serial.printf("sent group %s ct=%d\n", argv[1], atoi(argv[2]));
+  }
+  else if (strcmp(argv[0], "grename") == 0) {
+    if (argc < 3) { Serial.println("usage: grename <g> <name...>"); return; }
+    std::string nm(argv[2]);
+    for (int i = 3; i < argc; i++) nm += std::string(" ") + std::string(argv[i]);
+    if (mesh_.groupRename((uint8_t)atoi(argv[1]), nm)) Serial.printf("renamed gid %s to '%s'\n", argv[1], nm.c_str());
+    else Serial.println("no such group (see 'groups')");
+  }
+  else if (strcmp(argv[0], "gdel") == 0) {
+    if (argc < 2) { Serial.println("usage: gdel <g>"); return; }
+    mesh_.groupDelete((uint8_t)atoi(argv[1]));
+    Serial.printf("deleted gid %s (members unassigned on air)\n", argv[1]);
+  }
+  else if (strcmp(argv[0], "assign") == 0) {
+    if (argc < 3) { Serial.println("usage: assign <n> <g>   (g=0 unassigns)"); return; }
+    int num = atoi(argv[1]), gid = atoi(argv[2]);
+    if (mesh_.assignGroup((uint8_t)num, (uint8_t)gid))
+      Serial.printf("light #%d -> gid %d%s\n", num, gid, gid == 0 ? " (unassigned)" : "");
+    else
+      Serial.println("no such light (see 'list')");
   }
 
   else if (strcmp(argv[0], "scan") == 0) {

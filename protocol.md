@@ -106,9 +106,9 @@ const  const  rolling    e.g. E8 70 72     type    factory
 
 **Light type table** ([src/MeshController.cpp:12](src/MeshController.cpp)): `39 AE`=Smart (on/off), `A1 A8`=RGBW, `A0 A8`=RGB, `2A A8`=Color (RGB-capable — our 3 bulbs).
 
-### 2.7 Group & assign commands (app-side; recovered from the phone's captures)
+### 2.7 Group & assign commands (adopted — we send these; opcodes first recovered from the app)
 
-The BRGD **app** groups bulbs and drives them by group — under the app's own mesh key. **Reference only: this project does NOT adopt it.** We are the key originator ([CLAUDE.md](CLAUDE.md) §1) and expose *each light individually* (no group APIs). Documented here because a bulb the app has grouped may only answer group frames, and [tools/decode_fastcon.py](tools/decode_fastcon.py) has to read them.
+Group control is a **first-class feature**: we drive a whole group with ONE FastCon frame to its group id (gid) instead of N per-bulb frames. As the key originator ([CLAUDE.md](CLAUDE.md) §1) we send these under **our own key** — [applyGroup()](src/MeshController.cpp) (control) and [assignGroup()](src/MeshController.cpp) (membership). The opcodes below were first *recovered* from the BRGD app's captures and we emit the same frames; a bulb the app has claimed is keyed to the app's key (reclaim note below), and [tools/decode_fastcon.py](tools/decode_fastcon.py) still has to read the app's frames.
 
 The app's frames are decoded with **the app's own mesh key** — distinct from the factory key and from ours (which `MeshController` generates and writes via SET_KEY). That key is *recovered*, not guessed, by two methods:
 
@@ -123,16 +123,18 @@ The app's frames are decoded with **the app's own mesh key** — distinct from t
 
 Opcodes seen in the capture (all checksum-valid; header factory-XORed per §2.1):
 
-| opcode | meaning | example data |
-|--------|---------|--------------|
-| `0x21` | **ASSIGN** light → group | `21 01 01` = light #1 → group 1 |
-| `0x22` | **SINGLE** on/off (d[2]&0x80 = ON) | `22 01 80` ON · `22 01` OFF |
-| `0x43` | **GROUP** on/off | `43 2A A8 <gid>` |
-| `0x93` | **GROUP** colour | `93 2A A8 <gid> …` |
-| `0x72` | **SINGLE** colour | `72 <light> 80 B R G …` |
+| opcode | meaning | bytes (as we emit them) |
+|--------|---------|--------------------------|
+| `0x21` | **ASSIGN** light → group | `21 <light> <gid>` (3 B) |
+| `0x43` | **GROUP** on/off + brightness | `43 2A A8 <gid> <on\|brt>` (5 B) |
+| `0x93` | **GROUP** colour (RGB **or** white) | `93 2A A8 <gid> <on\|brt> B R G WW CW` (10 B) |
+| `0x22` | **SINGLE** on/off + brightness (one bulb) | `22 <light> <on\|brt>` — the §2.5 op |
+| `0x72` | **SINGLE** colour (one bulb) | `72 <light> ff B R G WW CW` — the §2.5b op |
 
-- Group frames are keyed by low nibble `0x03` and address the group as `<2A A8 type-code> <group_id>` (i.e. `data[1..3]`), then carry the payload.
-- `0x22` (single on/off/brightness) and `0x72` (single colour) are the **same** opcodes we send in §2.5 — the app just runs them against its own key and light numbers.
+- `<on|brt>` byte: bit 7 = on, low 7 = brightness 0–127 (`off` = `0x00`, `on` = `0x80 | brt`). Group frames carry the fixed type-code `2A A8` at `data[1..2]` and the gid at `data[3]`.
+- **Colour (10 B)** is one unified RGBW frame, two mutually-exclusive modes (as §2.5b): RGB = `B R G 00 00`; white/CT = `00 00 00 WW CW`, with `WW = 255 − cool, CW = cool`, `cool = (K−2700)·255/3300` (K clamped 2700–6000).
+- **Assign / unassign (the gid model):** a bulb holds **ONE** gid; an `0x21` ASSIGN overwrites it. We keep every light in a group — **gid 1 = default** (baked in at SET_KEY). Leaving a group, or deleting it, sends its members home to **gid 1** (an `0x21 <light> 01` one-shot each); there is no user-reachable "unassigned". gid 0 is only the wire-level unassign primitive — the API rejects `g=0` and the UI offers only real groups.
+- `0x22` (single on/off) and `0x72` (single colour) are the **same** opcodes as §2.5 — the group frames (`0x43`/`0x93`) are their group-addressed cousins.
 - WAKE / SET_KEY data regions ride the **factory** key, not the mesh key (§2.4), so `decode_fastcon.py` handles them separately.
 
 ### 2.8 The forward/relay bit (mesh relaying)

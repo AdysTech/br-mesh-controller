@@ -313,6 +313,463 @@ void MeshController::drainCommandQueue()
 }
 
 // ============================================================================
+//  Groups (Phase 1: group-level control)
+//
+//  A group = every bulb whose gid byte equals the group's gid. Control is ONE
+//  FastCon frame to the gid (0x43 on/off, 0x93 colour) instead of N per-bulb
+//  frames — the bulbs that hold that gid apply it and relay it across the mesh.
+//  Assign/unassign is a per-bulb 0x21 one-shot (a bulb holds ONE gid at a time;
+//  assigning to a new gid overwrites the old, and gid 0 = unassigned).
+//
+//  Threading mirrors the per-bulb queue: the control/assign methods are callable
+//  from any context (web/serial) and only stamp state + set a pending flag under
+//  cmdMux_. loop() (drainGroupCommands) is the sole air-time owner — it fires the
+//  pending group frame + pending assigns, each ×CMD_REPEAT, T_TX_MS apart.
+//  Rejected while scanning (the radio is time-sliced), same as enqueue().
+// ============================================================================
+
+// Build + send ONE variable-length CONTROL frame under our key. Loop task only
+// (drainGroupCommands). Same shape as singleControl, but the data length is the
+// frame's (assign=3, group on/off=5, group colour=10 — all ≤12).
+void MeshController::sendFrame(const std::vector<uint8_t>& data)
+{
+  std::vector<uint8_t> rf =
+      protocol::generate_command(protocol::CONTROL, data, my_key, true);
+  std::string sd = protocol::to_adv_data(rf);
+  armMfgAdvertise(sd);
+  pAdvertising->start();
+  delay(250);
+  pAdvertising->stop();
+}
+
+// One group frame carrying the group's ENTIRE believed state — the group analog
+// of applyLight (off → 0x43 on/off; white → 0x43 dim; rgb/ct → 0x93 colour).
+// The 0x2A 0xA8 OUI/type pair is fixed for group frames (protocol.md / decoder).
+void MeshController::applyGroup(uint8_t gid, const GroupInfo& g)
+{
+  if (!g.on)
+  {
+    std::vector<uint8_t> d = { 0x43, 0x2A, 0xA8, gid, 0x00 };   // on-bit clear
+    sendFrame(d);
+    return;
+  }
+  if (g.colorMode == 0)
+  {
+    std::vector<uint8_t> d = { 0x43, 0x2A, 0xA8, gid, (uint8_t)(0x80 | (g.brightness & 0x7f)) };
+    sendFrame(d);
+    return;
+  }
+  std::vector<uint8_t> d(10, 0);
+  d[0] = 0x93; d[1] = 0x2A; d[2] = 0xA8;
+  d[3] = gid;
+  d[4] = 0x80 | (g.brightness & 0x7f);   // on-bit | brightness
+  if (g.colorMode == 1)
+  {
+    d[5] = g.rgbB; d[6] = g.rgbR; d[7] = g.rgbG;   // B R G
+    d[8] = 0; d[9] = 0;                            // white pair off (RGB mode)
+  }
+  else // colorMode == 2 — white (colour-temp) WW/CW crossfade (mirror applyLight).
+  {
+    int32_t k = g.ct;
+    if (k < 2700) k = 2700;
+    if (k > 6000) k = 6000;
+    uint8_t cool = (uint8_t)((uint32_t)(k - 2700) * 255u / 3300u);   // 0=warm … 255=cool
+    d[5] = 0; d[6] = 0; d[7] = 0;                        // RGB triple off (white mode)
+    d[8] = 255 - cool;                                   // warm-white (WW)
+    d[9] = cool;                                         // cool-white (CW)
+  }
+  sendFrame(d);
+}
+
+// Reflect a group's believed state onto every member (called under cmdMux_) so the
+// per-bulb source of truth + the retransmitTick convergence stay in step with the
+// group frame just told the air (retransmitTick re-asserts per-bulb state, so a
+// group-only update would otherwise be undone on the next tick).
+void MeshController::syncMembersToGroup(uint8_t gid)
+{
+  auto it = groups_.find(gid);
+  if (it == groups_.end())
+    return;
+  const GroupInfo& g = it->second;
+  for (auto& l : myLights)
+    if (l.isRegistered && l.gid == gid)
+    {
+      l.on = g.on;
+      l.brightness = g.brightness;
+      l.rgbR = g.rgbR; l.rgbG = g.rgbG; l.rgbB = g.rgbB;
+      l.ct = g.ct;
+      l.colorMode = g.colorMode;
+    }
+}
+
+// loop()-only: fire the pending group frame + any pending assign one-shots, each
+// repeated CMD_REPEAT times, T_TX_MS apart. Reads the pending state the same
+// way drainCommandQueue reads the queue (writers take cmdMux_; benign here).
+void MeshController::drainGroupCommands()
+{
+  if (!started_ || isScanning_)
+    return;
+
+  // Group control: latest-wins single slot — send it now if pace-allowed.
+  if (groupPending_)
+  {
+    uint8_t gid = groupGid_;
+    auto it = groups_.find(gid);
+    groupPending_ = false;
+    if (it != groups_.end() && (uint32_t)(millis() - lastQueueSlotMs_) >= T_TX_MS)
+    {
+      for (int r = 0; r < CMD_REPEAT; r++)
+        applyGroup(gid, it->second);
+      lastQueueSlotMs_ = millis();
+      vTaskDelay(1);
+    }
+  }
+
+  // Assign one-shots: FIFO, each a 0x21 frame ×CMD_REPEAT.
+  while (assignQCount_ > 0 && (uint32_t)(millis() - lastQueueSlotMs_) >= T_TX_MS)
+  {
+    AssignCmd c = assignQ_[assignQHead_ % ASSIGN_QUEUE_SIZE];
+    assignQHead_ = (assignQHead_ + 1) % ASSIGN_QUEUE_SIZE;
+    assignQCount_--;
+    uint8_t f[3] = { 0x21, c.light, c.gid };
+    for (int r = 0; r < CMD_REPEAT; r++)
+      sendFrame(std::vector<uint8_t>(f, f + 3));
+    lastQueueSlotMs_ = millis();
+    vTaskDelay(1);
+  }
+}
+
+// --- group control (callable from any context) -------------------------------
+
+bool MeshController::groupState(uint8_t gid, bool on)
+{
+  if (!started_ || isScanning_)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  GroupInfo& g = groups_[gid];
+  g.on = on;
+  syncMembersToGroup(gid);
+  groupPending_ = true;
+  groupGid_ = gid;
+  stateDirty_ = true;
+  groupDirty_ = true;
+  xSemaphoreGive(mux);
+  return true;
+}
+
+bool MeshController::groupBrightness(uint8_t gid, uint8_t level)
+{
+  if (!started_ || isScanning_)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  GroupInfo& g = groups_[gid];
+  g.brightness = level & 0x7f;
+  syncMembersToGroup(gid);
+  groupPending_ = true;
+  groupGid_ = gid;
+  stateDirty_ = true;
+  groupDirty_ = true;
+  xSemaphoreGive(mux);
+  return true;
+}
+
+bool MeshController::groupColorTemp(uint8_t gid, uint16_t t)
+{
+  if (!started_ || isScanning_)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  GroupInfo& g = groups_[gid];
+  g.ct = t;
+  g.colorMode = 2;
+  g.on = true;          // a CT frame implies on (mirrors per-bulb colorTemp)
+  syncMembersToGroup(gid);
+  groupPending_ = true;
+  groupGid_ = gid;
+  stateDirty_ = true;
+  groupDirty_ = true;
+  xSemaphoreGive(mux);
+  return true;
+}
+
+bool MeshController::groupRgb(uint8_t gid, uint8_t r, uint8_t g, uint8_t b)
+{
+  if (!started_ || isScanning_)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  GroupInfo& grp = groups_[gid];
+  grp.rgbR = r; grp.rgbG = g; grp.rgbB = b;
+  grp.colorMode = 1;
+  grp.on = true;        // an RGB frame implies on (mirrors per-bulb rgb)
+  syncMembersToGroup(gid);
+  groupPending_ = true;
+  groupGid_ = gid;
+  stateDirty_ = true;
+  groupDirty_ = true;
+  xSemaphoreGive(mux);
+  return true;
+}
+
+// --- group membership (assign / create / rename / delete) -------------------
+
+GroupInfo& MeshController::ensureGroup(uint8_t gid)
+{
+  auto it = groups_.find(gid);
+  if (it != groups_.end())
+    return it->second;
+  GroupInfo& g = groups_[gid];      // inserts the default record
+  g.name = std::string("Group ") + std::to_string(gid);  // sensible default; user renames
+  return g;
+}
+
+// Assign (or unassign, gid==0) a light to a gid. Stamps the light's gid, persists,
+// and queues a 0x21 one-shot. A bulb holds ONE gid, so this overwrites the old.
+bool MeshController::assignGroup(uint8_t lightNumber, uint8_t gid)
+{
+  LightDevice *l = findLightByNumber(lightNumber);
+  if (!l)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  l->gid = gid;
+  // Queue the one-shot (FIFO; a group delete can push one per member).
+  if (assignQCount_ == ASSIGN_QUEUE_SIZE)
+  {
+    assignQHead_ = (assignQHead_ + 1) % ASSIGN_QUEUE_SIZE;
+    assignQCount_--;
+    assignOverflow_++;
+  }
+  assignQ_[(assignQHead_ + assignQCount_) % ASSIGN_QUEUE_SIZE] = { lightNumber, gid };
+  assignQCount_++;
+  if (gid != 0)
+    ensureGroup(gid);   // make sure a record exists for UI/HA listing
+  xSemaphoreGive(mux);
+
+  saveLights();        // persist the gid change (NVS gid<n>)
+  if (gid != 0)
+  {
+    groupDirty_ = true;
+    if (onGroupChanged_)
+      onGroupChanged_(gid);
+  }
+  return true;
+}
+
+bool MeshController::groupCreate(const std::string& name, uint8_t& outGid)
+{
+  // Allocate the lowest unused gid (skip 0=unassigned, and skip any gid already
+  // referenced by a group record OR a light — reusing one would silently merge).
+  bool used[256] = { false };
+  for (auto& kv : groups_)
+    used[kv.first] = true;
+  for (auto& l : myLights)
+    if (l.isRegistered && l.gid)
+      used[l.gid] = true;
+  uint8_t gid = 0;
+  for (int i = 1; i <= 255; i++)
+    if (!used[i])
+    {
+      gid = (uint8_t)i;
+      break;
+    }
+  if (gid == 0)
+    return false;   // out of gids (255 in use)
+
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  GroupInfo& g = groups_[gid];
+  g.name = name.empty() ? (std::string("Group ") + std::to_string(gid)) : name;
+  xSemaphoreGive(mux);
+
+  outGid = gid;
+  saveGroups();
+  if (onGroupChanged_)
+    onGroupChanged_(gid);
+  return true;
+}
+
+bool MeshController::groupRename(uint8_t gid, const std::string& name)
+{
+  if (gid == 0)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+  auto it = groups_.find(gid);
+  if (it == groups_.end())
+  {
+    xSemaphoreGive(mux);
+    return false;
+  }
+  it->second.name = name;
+  xSemaphoreGive(mux);
+
+  saveGroups();
+  if (onGroupChanged_)
+    onGroupChanged_(gid);
+  return true;
+}
+
+bool MeshController::groupDelete(uint8_t gid)
+{
+  if (gid == 0)
+    return false;
+  SemaphoreHandle_t mux = cmdMux_ ? cmdMux_ : xSemaphoreCreateMutex();
+  if (!mux)
+    return false;
+  if (xSemaphoreTake(mux, portMAX_DELAY) != pdTRUE)
+    return false;
+
+  // Return every member to the default group (a 0x21 gid=1 one-shot each): a
+  // light is always in a group, so deleting one sends its bulbs home to gid 1.
+  for (auto& l : myLights)
+    if (l.isRegistered && l.gid == gid)
+    {
+      l.gid = 1;
+      if (assignQCount_ == ASSIGN_QUEUE_SIZE)
+      {
+        assignQHead_ = (assignQHead_ + 1) % ASSIGN_QUEUE_SIZE;
+        assignQCount_--;
+        assignOverflow_++;
+      }
+      assignQ_[(assignQHead_ + assignQCount_) % ASSIGN_QUEUE_SIZE] = { l.number, 1 };
+      assignQCount_++;
+    }
+
+  bool existed = (groups_.erase(gid) != 0);
+  xSemaphoreGive(mux);
+
+  saveLights();          // persist members' gid=1 (home = default group)
+  if (existed)
+  {
+    saveGroups();
+    if (onGroupDeleted_)
+      onGroupDeleted_(gid);
+  }
+  return true;
+}
+
+int MeshController::groupMembers(uint8_t gid, std::vector<uint8_t>& outNumbers) const
+{
+  int n = 0;
+  for (auto& l : myLights)
+    if (l.isRegistered && l.gid == gid)
+    {
+      outNumbers.push_back(l.number);
+      n++;
+    }
+  return n;
+}
+
+void MeshController::listGroupGids(std::vector<uint8_t>& out) const
+{
+  for (auto& kv : groups_)
+    if (kv.first)
+      out.push_back(kv.first);
+}
+
+// --- group persistence (NVS "brmesh") ----------------------------------------
+
+void MeshController::saveGroups()
+{
+  int n = 0;
+  for (auto& kv : groups_)
+    if (kv.first)
+      n++;
+  prefs.begin("brmesh", false);
+  prefs.putInt("gcnt", n);
+  int i = 0;
+  for (auto& kv : groups_)
+  {
+    if (!kv.first)
+      continue;
+    const GroupInfo& g = kv.second;
+    String k = String(i);
+    prefs.putInt(("ggid" + k).c_str(), kv.first);
+    prefs.putString(("gnm" + k).c_str(), g.name.c_str());
+    prefs.putInt(("gon" + k).c_str(), g.on ? 1 : 0);
+    prefs.putInt(("gbri" + k).c_str(), g.brightness);
+    prefs.putInt(("grr" + k).c_str(), g.rgbR);
+    prefs.putInt(("grg" + k).c_str(), g.rgbG);
+    prefs.putInt(("grb" + k).c_str(), g.rgbB);
+    prefs.putInt(("gct" + k).c_str(), g.ct);
+    prefs.putInt(("gcm" + k).c_str(), g.colorMode);
+    i++;
+  }
+  prefs.end();
+  LOGD("Saved %d groups to NVS", n);
+}
+
+void MeshController::loadGroups()
+{
+  prefs.begin("brmesh", false);
+  int n = prefs.getInt("gcnt", 0);
+  for (int i = 0; i < n; i++)
+  {
+    String k = String(i);
+    uint8_t gid = (uint8_t)prefs.getInt(("ggid" + k).c_str(), 0);
+    if (gid == 0)
+      continue;
+    GroupInfo g;
+    g.name = prefs.getString(("gnm" + k).c_str(), "Group").c_str();
+    g.on = prefs.getInt(("gon" + k).c_str(), 1) != 0;
+    g.brightness = (uint8_t)prefs.getInt(("gbri" + k).c_str(), 127);
+    g.rgbR = (uint8_t)prefs.getInt(("grr" + k).c_str(), 255);
+    g.rgbG = (uint8_t)prefs.getInt(("grg" + k).c_str(), 255);
+    g.rgbB = (uint8_t)prefs.getInt(("grb" + k).c_str(), 255);
+    g.ct = (uint16_t)prefs.getInt(("gct" + k).c_str(), 4000);
+    g.colorMode = (uint8_t)prefs.getInt(("gcm" + k).c_str(), 0);
+    groups_[gid] = g;
+  }
+  prefs.end();
+
+  // Every gid a light references should have a record (so the default gid 1 is
+  // listed even if it was never explicitly created). Boot-context: single-threaded.
+  for (auto& l : myLights)
+    if (l.isRegistered && l.gid)
+      ensureGroup(l.gid);
+
+  LOGF("Restored %d groups from NVS", n);
+}
+
+// Debounced NVS persist of group records (name + believed state) — the group
+// analog of saveStateIfDirty, so a slider drag doesn't hammer NVS.
+void MeshController::saveGroupIfDirty()
+{
+  if (!groupDirty_)
+    return;
+  uint32_t now = millis();
+  if ((uint32_t)(now - lastGroupSaveMs_) < 500)
+    return;
+  lastGroupSaveMs_ = now;
+  groupDirty_ = false;
+  saveGroups();
+}
+
+// ============================================================================
 //  Scan plumbing
 // ============================================================================
 // NimBLE's start() is NON-BLOCKING and takes duration in MILLISECONDS. The
@@ -523,7 +980,8 @@ void MeshController::addLight(uint8_t number, LightDevice &light)
   for (int i = 0; i < 6; i++)
     data[i] = light.mfgData[6 + i]; // mac (from mfg data)
   data[6] = number;                 // requested light id
-  data[7] = 0x01;                   // group id
+  data[7] = 0x01;                   // group id (default group)
+  light.gid = 1;                    // mirror the wire: a keyed bulb lands in the default group
   data[8] = my_key[0];
   data[9] = my_key[1];
   data[10] = my_key[2];
@@ -658,9 +1116,12 @@ void MeshController::loop()
     fireScanState(false);   // bridge: publish hub state (HA "Scan"=idle) on completion
     LOGF("Discovery complete");
   }
-  saveStateIfDirty(); // FR-05: persist believed state (debounced; no-op when clean)
-  retransmitTick();   // P2.9: re-assert last known state on a cadence
-  drainCommandQueue(); // P3.9: sole air-time owner — send pending controls, T_TX_MS apart
+  saveStateIfDirty();   // FR-05: persist believed state (debounced; no-op when clean)
+  saveGroupIfDirty();   // Phase 1: persist group records (name/state), debounced
+  retransmitTick();     // P2.9: plan the convergence (per-bulb + agreed-group frames)
+  drainCommandQueue();  // P3.9: send pending per-bulb controls, T_TX_MS apart
+  drainGroupCommands(); // Phase 1: send the pending group frame + assign one-shots
+  drainResyncGroups();  // P2.9 group-aware: send this tick's agreed-group resync frames
 }
 
 // End a running (background) raw scan on demand. Only meaningful while a scan is
@@ -789,6 +1250,7 @@ void MeshController::saveLights()
     prefs.putInt(("rb" + String(i)).c_str(), l.rgbB);
     prefs.putInt(("ct" + String(i)).c_str(), l.ct);   // Kelvin — one 16-bit value, one key
     prefs.putInt(("cm" + String(i)).c_str(), l.colorMode);
+    prefs.putInt(("gid" + String(i)).c_str(), l.gid); // group membership (default 1)
     i++;
   }
   prefs.end();
@@ -822,11 +1284,13 @@ void MeshController::loadLights()
     l.rgbB = (uint8_t)prefs.getInt(("rb" + String(i)).c_str(), 255);
     l.ct = (uint16_t)prefs.getInt(("ct" + String(i)).c_str(), 4000);   // absent (pre-Kelvin) → neutral
     l.colorMode = (uint8_t)prefs.getInt(("cm" + String(i)).c_str(), 0);
+    l.gid = (uint8_t)prefs.getInt(("gid" + String(i)).c_str(), 1);     // absent (pre-group) → default group
     l.isRegistered = true;
     myLights.push_back(l);
     fireRegistered(myLights.back());
   }
   prefs.end();
+  loadGroups();   // one boot restore covers both (light list + group records)
   LOGF("Restored %d lights from NVS", n);
 }
 
@@ -866,10 +1330,16 @@ void MeshController::saveStateIfDirty()
 
 // Re-assert every registered light's last known state so a bulb that missed a
 // command (it was unpowered when we sent it) converges to what the user set.
-// ENQUEUES every light — the pacer sends the exact same unified applyLight()
-// frame a user change sends, so a re-transmit and a control are indistinguishable
-// on the air (§8: the queue is the one path to the air). Skipped while scanning
-// (the radio is time-sliced) and when disabled (0).
+//
+// GROUP-AWARE (delta detection): a NAMED group (gid ≥ 2) whose members all share
+// one state is re-asserted with a SINGLE group frame — one air slot for N bulbs —
+// because a group frame then has the identical air effect to N per-bulb frames.
+// Any group with a diverged member — and the default bucket (gid 1) / unassigned
+// (gid 0) — falls back to per-bulb re-assert, so a bulb the user set individually
+// is never clobbered back to the group's state. This only PLANS the work; the
+// air-time is owned by drainCommandQueue() (per-bulb) + drainResyncGroups()
+// (agreed-group frames), both T_TX_MS-paced. Skipped while scanning (the radio is
+// time-sliced) and when disabled (0).
 void MeshController::retransmitTick()
 {
   if (retransmitIntervalMs_ == 0)
@@ -881,17 +1351,125 @@ void MeshController::retransmitTick()
     return;
   lastRetransmitMs_ = now;
 
-  int queued = 0;
+  // Distinct gids actually held by registered lights (we only re-assert real bulbs).
+  bool present[256] = { false };
   for (auto &l : myLights)
+    if (l.isRegistered)
+      present[l.gid] = true;
+
+  int perLight = 0, groupFramed = 0;
+  for (int gid = 0; gid < 256; gid++)
   {
-    if (!l.isRegistered)
+    if (!present[gid])
       continue;
-    if (enqueue(l.number))
-      queued++;
+    if (gid < 2)   // default bucket (gid 1) + unassigned (gid 0): independent → per-bulb
+    {
+      for (auto &m : myLights)
+        if (m.isRegistered && m.gid == gid)
+          if (enqueue(m.number)) perLight++;
+      continue;
+    }
+    // Named group: collapse to one group frame only if EVERY member is in the
+    // SAME state (then the group frame is exactly equivalent to N per-bulb frames).
+    std::vector<uint8_t> mem;
+    groupMembers(gid, mem);
+    if (mem.empty())
+      continue;
+    bool agree = true;
+    for (size_t i = 1; i < mem.size(); i++)
+      if (!memberStateEq(mem[0], mem[i])) { agree = false; break; }
+
+    if (agree)
+    {
+      if (resyncCount_ < RESYNC_QUEUE_SIZE)
+      {
+        resyncQ_[(resyncHead_ + resyncCount_) % RESYNC_QUEUE_SIZE] = (uint8_t)gid;
+        resyncCount_++;
+        groupFramed++;
+      }
+    }
+    else
+    {
+      // Diverged: this gid resyncs per-bulb — each keeps its own state.
+      for (uint8_t n : mem)
+        if (enqueue(n)) perLight++;
+    }
   }
-  if (queued)
-    LOGD("converge: re-asserted %d light(s)", queued);
+  if (groupFramed || perLight)
+    LOGD("converge: re-asserted %d group frame(s) + %d per-bulb", groupFramed, perLight);
   stateDirty_ = false; // the re-transmit re-sent, not changed, the state — don't re-save
+}
+
+// Do two registered lights carry the identical desired state — i.e. every field
+// a frame actually carries for their current colorMode? (mode 0: on+brightness;
+// mode 1: +rgb triple; mode 2: +colour-temp). If they match, one group frame
+// re-asserting that state has the SAME air effect as a per-bulb frame for each,
+// so retransmitTick may safely collapse the pair into a single group frame.
+bool MeshController::memberStateEq(uint8_t n1, uint8_t n2)
+{
+  LightDevice *a = findLightByNumber(n1);
+  LightDevice *b = findLightByNumber(n2);
+  if (!a || !b)
+    return false;
+  if (a->on != b->on || a->brightness != b->brightness || a->colorMode != b->colorMode)
+    return false;
+  if (a->colorMode == 1)
+    return a->rgbR == b->rgbR && a->rgbG == b->rgbG && a->rgbB == b->rgbB;
+  if (a->colorMode == 2)
+    return a->ct == b->ct;
+  return true; // colorMode 0 (colour unset): only on + brightness ride the frame
+}
+
+// loop()-only: send this tick's resync plan — one group frame per agreed gid.
+// Mirrors drainGroupCommands pacing (shared lastQueueSlotMs_, T_TX_MS, CMD_REPEAT)
+// and reads its loop-only FIFO the way drainCommandQueue reads cmdQueue_. Re-verifies
+// agreement immediately before TX: if a member diverged between the plan (in
+// retransmitTick) and now, fall back to per-bulb for that group rather than clobber
+// the bulb the user just set. The frame carries member[0]'s state (identical to the
+// others') — the group analog of applyLight.
+void MeshController::drainResyncGroups()
+{
+  if (!started_ || isScanning_)
+    return;
+  while (resyncCount_ > 0 && (uint32_t)(millis() - lastQueueSlotMs_) >= T_TX_MS)
+  {
+    uint8_t gid = resyncQ_[resyncHead_ % RESYNC_QUEUE_SIZE];
+    resyncHead_ = (resyncHead_ + 1) % RESYNC_QUEUE_SIZE; // pop up front: a scan/stop mid-drain can't strand it
+    resyncCount_--;
+
+    std::vector<uint8_t> mem;
+    groupMembers(gid, mem);
+    if (mem.empty())
+      continue; // members went away (unregistered / reassigned) since the plan
+
+    bool agree = true;
+    for (size_t i = 1; i < mem.size(); i++)
+      if (!memberStateEq(mem[0], mem[i])) { agree = false; break; }
+
+    if (agree)
+    {
+      if (LightDevice *l0 = findLightByNumber(mem[0]))
+      {
+        GroupInfo g;                       // the state they all share (from member[0])
+        g.on = l0->on;
+        g.brightness = l0->brightness;
+        g.rgbR = l0->rgbR; g.rgbG = l0->rgbG; g.rgbB = l0->rgbB;
+        g.ct = l0->ct;
+        g.colorMode = l0->colorMode;
+        for (int r = 0; r < CMD_REPEAT; r++)
+          applyGroup(gid, g);
+      }
+    }
+    else
+    {
+      // A member diverged since the plan — never clobber it; per-bulb instead.
+      // Enqueue (not send inline) so drainCommandQueue paces them on the next pass.
+      for (uint8_t n : mem)
+        enqueue(n);
+    }
+    lastQueueSlotMs_ = millis();
+    vTaskDelay(1);
+  }
 }
 
 bool MeshController::rename(uint8_t number, const std::string &name)

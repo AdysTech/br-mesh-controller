@@ -9,7 +9,7 @@
 // Checks:
 //   1. page loads with NO pageerror/console error (the blank-page regression)
 //   2. #app actually rendered (nav + a panel + the light card)
-//   3. hash routing switches all four pages (Lights/Config/Console/Info)
+//   3. hash routing switches all five pages (Lights/Groups/Config/Console/Info)
 //   4. one light toggle round-trip (off then on) — POST /api/light?n=1
 //   5. colour + white-LED (CT) controls (P2.10) drive the board's believed
 //      state end-to-end, and a refresh RESTORES it (P2.8 — no white box)
@@ -74,7 +74,7 @@ try {
     const app = await page.$eval('#app', (el) => el.textContent || '');
     assert(app.replace(/\s+/g, '').length > 40, `#app nearly empty: "${app.slice(0, 80)}"`);
     const navs = await page.$$eval('nav a', (a) => a.map((x) => x.textContent));
-    assert(navs.length === 4, `nav links: ${JSON.stringify(navs)}`);
+    assert(navs.length === 5, `nav links: ${JSON.stringify(navs)}`);
     if (status.lights > 0) {
       await page.waitForSelector('.light', { timeout: 5000 });
       const head = await page.$eval('.light .name', (el) => el.textContent);
@@ -85,6 +85,7 @@ try {
   // ── 3: hash routing — every page renders ─────────────────────────────
   const PAGES = [
     ['lights', 'Discovery'],
+    ['groups', 'Membership'],
     ['config', 'Device'],
     ['console', 'board log'],
     ['info', 'Build'],
@@ -206,8 +207,12 @@ try {
   // WebSocket + its HTTP keep-alives first: the board caps at
   // max_open_sockets=12, and holding the browser's sockets open while Node
   // fires its own requests intermittently exhausts the pool → "fetch failed".
+  // Close the WHOLE browser (not just the page) so every one of its sockets is
+  // handed back to the board before the API round-trips run.
   await shot('99-final.png');   // final SPA screenshot while the page is live
   await page.close();
+  await browser.close().catch(() => {});
+  browser = null;
 
   if (status.lights > 0) {
     await section('backup → mutate → restore round-trip (reboots the board)');

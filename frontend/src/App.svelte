@@ -3,12 +3,14 @@
   import { api } from './lib/api.js';
   import { logStream } from './lib/ws.js';
   import LightsPage from './pages/LightsPage.svelte';
+  import GroupsPage from './pages/GroupsPage.svelte';
   import ConfigPage from './pages/ConfigPage.svelte';
   import ConsolePage from './pages/ConsolePage.svelte';
   import InfoPage from './pages/InfoPage.svelte';
 
   const PAGES = {
     lights: LightsPage,
+    groups: GroupsPage,
     config: ConfigPage,
     console: ConsolePage,
     info: InfoPage,

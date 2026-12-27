@@ -199,6 +199,8 @@ void setup() {
   g_mesh.setOnRenamed([](uint8_t n) { g_bridge.bulbRenamed(n); });
   g_mesh.setOnForgotten([](uint8_t n) { g_bridge.bulbForgotten(n); });
   g_mesh.setOnScanState([](bool scanning) { g_bridge.notifyScanState(scanning); });
+  g_mesh.setOnGroupChanged([](uint8_t gid) { g_bridge.groupChanged(gid); });
+  g_mesh.setOnGroupDeleted([](uint8_t gid) { g_bridge.groupDeleted(gid); });
   g_mesh.loadLights();                 // restore NVS lights (no publish yet)
   g_bridge.begin(s);                   // MQTT connect -> publishAll (full list + count)
 
