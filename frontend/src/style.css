@@ -92,6 +92,13 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 label.f { display: block; font-size: .8rem; color: var(--dim); margin-bottom: 8px; }
 label.f input, label.f select { display: block; width: 100%; margin-top: 3px; }
 
+/* OTA upload progress (Info → Update) */
+.bar {
+  height: 6px; border-radius: 3px; background: #10131a;
+  border: 1px solid var(--line); overflow: hidden; margin-top: 8px;
+}
+.bar > div { height: 100%; background: var(--accent); transition: width .15s linear; }
+
 /* ── light cards ─────────────────────────────────────────────────────── */
 .light {
   background: var(--panel); border: 1px solid var(--line);
@@ -102,6 +109,8 @@ label.f input, label.f select { display: block; width: 100%; margin-top: 3px; }
 .light .name input { font-size: 1rem; font-weight: 600; max-width: 100%; }
 .light .meta { color: var(--dim); font-size: .78rem; }
 .light .nameclash { color: var(--warn); font-size: .78rem; }
+.light.empty { border-style: dashed; }
+.light.empty .name { opacity: .72; }
 
 .switch {
   position: relative; width: 46px; height: 26px; flex: none;

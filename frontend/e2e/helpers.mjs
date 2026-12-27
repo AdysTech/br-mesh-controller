@@ -44,9 +44,16 @@ export async function ok(res) {
 
 /** fetch wrapper that returns {status, body, text} without throwing. */
 export async function req(method, url, body) {
+  // The board's LwIP stack (max_open_sockets=12) closes idle keep-alive
+  // connections aggressively; Node's global fetch pools sockets and can hand
+  // back one the board already dropped → intermittent "fetch failed" (curl
+  // works because it opens a fresh connection per call). `connection: close`
+  // forces a fresh connection per request so we never reuse a dead socket.
+  const headers = { connection: 'close' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(url, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     cache: 'no-store',
     signal: AbortSignal.timeout(10000),

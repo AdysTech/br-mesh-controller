@@ -105,6 +105,30 @@ def cmd_len(pt_head, data):
     return None
 
 
+def _colour_tail(data, base):
+    """Decode the shared colour payload that follows an on/brightness byte.
+
+    The byte at `base` is on(bit7)|brightness(low 7), then the light colour:
+    either RGB (B R G with WW=CW=0) or white-channel (B R G=0 with WW CW set).
+    Mirrors applyLight()'s d[2..7] layout for single (base=2) and group (base=4)."""
+    if len(data) <= base:
+        return ""
+    on = bool(data[base] & 0x80)
+    brt = data[base] & 0x7F
+    if len(data) <= base + 6:
+        return " on=%d brt=%d" % (on, brt)
+    b, r, g, ww, cw = data[base + 1], data[base + 2], data[base + 3], data[base + 4], data[base + 5]
+    mode = "rgb" if (b or r or g) else "ct"
+    tail = " B=%02x R=%02x G=%02x" % (b, r, g)
+    if mode == "ct":
+        cool = cw
+        k = 2700 + cool * 3300 // 255
+        tail += " WW=%02x CW=%02x (~%dK)" % (ww, cw, k)
+    else:
+        tail += " WW=%02x CW=%02x" % (ww, cw)
+    return " on=%d brt=%d %s%s" % (on, brt, mode, tail)
+
+
 def classify(typ, ln, data):
     if typ == 0:
         return "WAKE (boot / keying trigger)"
@@ -113,28 +137,82 @@ def classify(typ, ln, data):
     if typ != 5:
         return "control (unknown type)"
     op = data[0]
-    if op == 0x21:
-        return "ASSIGN  light=%02x -> group=%02x" % (data[1], data[2] if ln > 2 else 0)
-    if (op & 0xF) == 0x03:                       # group control; 2A A8 prefix + group_id
-        gid = data[3] if ln > 3 else None
-        extra = ("  payload=" + hexs(data[4:])) if ln > 4 else ""
-        return "GROUP %02x  group_id=%s%s" % (op, ("%02x" % gid) if gid is not None else "(all)", extra)
+    if op == 0x21:  # ASSIGN / UNASSIGN:  21 <light> <group>   (group 0 = unassign)
+        light = data[1] if ln > 1 else 0
+        gid = data[2] if ln > 2 else 0
+        verb = "UNASSIGN" if gid == 0 else "ASSIGN"
+        return "%s  light=%02x -> group=%02x" % (verb, light, gid)
+    if op == 0x43:  # GROUP on/off:  43 2A A8 <group> [on|brt]
+        gid = data[3] if ln > 3 else 0
+        state = (" ON" if (ln > 4 and data[4] & 0x80) else " OFF") if ln > 4 else ""
+        extra = _colour_tail(data, 4) if ln > 4 else ""
+        return "GROUP on/off  group=%02x%s%s" % (gid, state, extra)
+    if op == 0x93:  # GROUP colour:  93 2A A8 <group> <on|brt> <B R G WW CW>
+        gid = data[3] if ln > 3 else 0
+        return "GROUP colour  group=%02x%s" % (gid, _colour_tail(data, 4))
+    if (op & 0xF) == 0x03:  # other group opcodes (defensive)
+        gid = data[3] if ln > 3 else 0
+        return "GROUP 0x%02x  group=%02x payload=%s" % (op, gid, hexs(data[4:]))
     if (op & 0xF) == 0x0C:
         return "EFFECTS len=%d" % ln
-    if op == 0x72:
-        return "SINGLE color light=%02x" % (data[1] if ln > 1 else 0)
-    if op == 0x22:
+    if op == 0x72:  # SINGLE colour:  72 <light> <on|brt> <B R G WW CW>
+        light = data[1] if ln > 1 else 0
+        return "SINGLE colour  light=%02x%s" % (light, _colour_tail(data, 2))
+    if op == 0x22:  # SINGLE on/off:  22 <light> <on|brt>
+        light = data[1] if ln > 1 else 0
         state = "ON" if (ln > 2 and data[2] & 0x80) else "OFF"
-        return "SINGLE on/off light=%02x %s" % (data[1] if ln > 1 else 0, state)
+        brt = (" brt=%d" % (data[2] & 0x7F)) if ln > 2 else ""
+        return "SINGLE on/off  light=%02x %s%s" % (light, state, brt)
     return "control opcode=0x%02x len=%d" % (op, ln)
 
 
 def recover_key(bodies):
-    """Mode of body[12:16]: on an 8-byte command those bytes are 0-pad XOR key = raw key."""
-    votes = Counter(tuple(b[12:16]) for b in bodies)
-    if not votes:
+    """Recover the mesh key from a batch of bodies.
+
+    On a command whose data region is zero-padded in its last 4 bytes (a short
+    command, e.g. the 3-byte ASSIGN) body[12:16] == the raw 4-byte key. But a
+    capture dominated by long (12-byte) colour frames has NON-zero tails, so the
+    naive mode of body[12:16] picks up the wrong bytes. Instead: take every
+    distinct tail as a candidate key and keep the one under which the MOST frames
+    close their build_body checksum (cmd_len != None) — that's the real key."""
+    tails = [tuple(b[12:16]) for b in bodies]
+    if not tails:
         return None
-    return list(votes.most_common(1)[0][0])
+    def closes(key):
+        k = list(key)
+        n = 0
+        for b in bodies:
+            data = plaintext_data(list(b), k)
+            pt_head = [b[i] ^ FACTORY[i & 3] for i in range(4)]
+            if cmd_len(pt_head, data) is not None:
+                n += 1
+        return n
+    best, best_n = None, -1
+    for cand in sorted(set(tails)):
+        c = closes(cand)
+        if c > best_n:
+            best, best_n = cand, c
+    return list(best) if best is not None else None
+
+
+def decode_with_any_key(body, cands):
+    """Decode one body under whichever candidate key closes its checksum.
+
+    A capture often mixes senders (our board's key + the app's key), so no single
+    key decodes every frame. For each candidate key we check the build_body
+    checksum; the one that closes wins, preferring the LONGEST valid length (a
+    real command beats a spurious short prefix-closure). Returns (key, ln, data)
+    or None if no candidate closes it."""
+    pt = [body[i] ^ FACTORY[i & 3] for i in range(4)]
+    best = None
+    for k in cands:
+        data = plaintext_data(list(body), k)
+        ln = cmd_len(pt, data)
+        if ln is None:
+            continue
+        if best is None or ln > best[1]:
+            best = (k, ln, data)
+    return best
 
 
 def decode(payload, key=None, preamble=PREAMBLE, quiet=False):
@@ -274,29 +352,36 @@ def main():
         if not frames:
             print("  (no F0 FF frames in %s)" % args[1])
             return
-        # keep only full frames; auto-recover the mesh key from padding; decode distinct bodies
         bodies = [full_body(p) for p in frames]
         bodies = [b for b in bodies if b is not None]
         short = len(frames) - len(bodies)
-        rec = recover_key(bodies)
         print("  %d F0 FF frames (%d full, %d too-short ignored)" % (len(frames), len(bodies), short))
-        print("  recovered mesh key: %s%s"
-              % (hexs(rec) if rec else "(none)", " (from body[12:16] padding mode)"))
-        if key is None:
-            key = rec
-        by_body = Counter(tuple(b) for b in bodies)
-        print("\n  distinct payloads (%d):" % len(by_body))
-        for body, n in by_body.most_common():
-            h = header(list(body))
-            data = plaintext_data(list(body), key) if key else None
-            ln = cmd_len([body[i] ^ FACTORY[i & 3] for i in range(4)], data) if data else None
-            if ln is not None and key:
-                desc = "%s (len=%d)" % (classify(h["type"], ln, data[:ln]), ln)
-                shown = hexs(data[:ln])
-            else:
-                desc = h["type_name"]
-                shown = hexs(list(body[4:]))
-            print("    x%-4d type=%-8s data=%s   ->  %s" % (n, h["type_name"], shown, desc))
+
+        # A capture usually mixes senders (our board's key + the app's key), so a
+        # single recovered key won't decode every frame. Collect every candidate
+        # key (each frame's own tail) and let each frame resolve under whichever
+        # closes its checksum — that's why mixed captures decode fully here.
+        cands = [list(t) for t in sorted(set(tuple(b[12:16]) for b in bodies))]
+        if key is not None:
+            cands.append(key)
+
+        agg = Counter()
+        unknown = 0
+        for b in bodies:
+            typ = header(list(b))["type"]
+            r = decode_with_any_key(b, cands)
+            if r is None:
+                unknown += 1
+                continue
+            k, ln, data = r
+            khex = " ".join("%02x" % x for x in k)
+            agg[(typ, khex, " ".join("%02x" % x for x in data[:ln]), ln)] += 1
+
+        print("\n  distinct payloads (%d%s):"
+              % (len(agg), ("  + %d undecoded under any candidate key" % unknown) if unknown else ""))
+        for (typ, khex, dstr, ln), n in agg.most_common():
+            d = [int(x, 16) for x in dstr.split()]
+            print("    x%-4d key=%-12s data=%s   ->  %s" % (n, khex, dstr, classify(typ, ln, d)))
         return
     if not args:
         print("usage: decode_fastcon.py <hexbytes...> [--key aabbccdd] | --file <log> | --relay <log>")

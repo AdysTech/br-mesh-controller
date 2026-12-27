@@ -28,4 +28,24 @@ struct LightDevice {
   uint8_t rgbR      = 255, rgbG = 255, rgbB = 255;
   uint16_t ct       = 4000;         // colour temp in Kelvin, 2700 (warm) → 6000 (cool); the white LED (RGBW), split into the WW/CW pair only at TX
   uint8_t colorMode = 0;            // 0 = colour unset, 1 = rgb, 2 = ct
+
+  // ── Group membership ────────────────────────────────────────────────────
+  // The group-id byte the bulb is ASSIGNED to (0x21 frame). FastCon has no
+  // group readback, so a bulb's current group lives here. gid 1 is the default
+  // (SET_KEY bakes data[7]=0x01); gid 0 = unassigned. A bulb holds ONE gid at a
+  // time (the wire model), so it can be in exactly one group.
+  uint8_t gid       = 1;
+};
+
+// A group = every bulb sharing one group-id byte. Carries a display name + the
+// group's last-sent (believed) state so the UI/HA restore it after refresh/reboot.
+// colour fields mirror LightDevice so a group frame is built the same way a
+// single frame is (off / white / rgb / ct branches).
+struct GroupInfo {
+  std::string name = "Group";
+  bool    on        = true;
+  uint8_t brightness = 127;         // 0-127
+  uint8_t rgbR      = 255, rgbG = 255, rgbB = 255;
+  uint16_t ct       = 4000;
+  uint8_t colorMode = 0;            // 0 = colour unset, 1 = rgb, 2 = ct
 };

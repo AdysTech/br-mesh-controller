@@ -8,7 +8,7 @@
 //  core) publishes:
 //
 //    * the hub device (controller): sensors (scan state, lights, RSSI, MQTT
-//      link, queue depth) + a "Start scan" button;
+//      link, queue depth) + "Start scan" and "New group" buttons;
 //    * one bulb device per registered light (light entity: on/off, brightness
 //      0-255, RGB, colour temperature).
 //
@@ -16,9 +16,19 @@
 //    status                    hub availability (birth "online" / LWT "offline")
 //    state                     hub sensor JSON (retained, refreshed every 30 s)
 //    scan                      command: any payload -> requestScan()
+//    newgroup                  command: any payload -> groupCreate() ("New group")
 //    l<n>/state | l<n>/set     bulb state JSON (retained) | HA set command
 //    l<n>/availability        bulb availability (with the hub status in the
 //                             bulb's avty list, so ONE LWT takes all down)
+//    l<n>/group | l<n>/group_set  (PROTOTYPE: the per-light group-assignment
+//                             select — state = the light's current group name,
+//                             set = a group NAME -> assignGroup(). Options =
+//                             the group names. Isolated; trivially removable.)
+//    g<gid>/state | g<gid>/set group state JSON (retained) | HA set command
+//                               — a membered group is a standard HA light (the
+//                               default bucket gid 1 included); an empty group
+//                               (no registered lights) is hidden, like the SPA.
+//                               A group's availability is the hub status.
 //
 //  Rule: nothing is published before MQTT_EVENT_CONNECTED (birth + discovery +
 //  state go out on CONNECTED and on `homeassistant/status` = "online").
@@ -63,6 +73,14 @@ class HaBridge {
   /// the state at the transition instead. (publishHubState reads the live flag.)
   void notifyScanState(bool scanning);
 
+  // ---- group entities (Phase 1 groups, exposed as HA lights) -------------
+  /// A group's membership or state changed (a member assigned in/out, created,
+  /// or renamed): re-reconcile which membered groups are exposed (publish/purge).
+  void groupChanged(uint8_t gid);
+  /// A group was deleted: re-reconcile — its entity is purged if exposed, and a
+  /// freed member's new home (usually the default gid 1) is exposed if membered.
+  void groupDeleted(uint8_t gid);
+
   // ---- introspection (web /api/status, console) ---------------------------
   bool enabled() const { return enabled_; }
   bool connected() const { return connected_; }
@@ -101,14 +119,27 @@ class HaBridge {
   int     pendingPurgeCount_ = 0;
   SemaphoreHandle_t purgeMux_ = nullptr;
 
+  // group entities currently exposed to HA (discovery published). reconcileGroups()
+  // publishes membered groups not in this list, purges exposed groups that lost
+  // membership or were deleted, and re-asserts state. Membership (not the groups()
+  // map) is the exposure criterion — an empty group (no registered lights) is
+  // hidden, like the SPA. Tracking the set lets a DELETED group still be purged.
+  uint8_t exposedGids_[48];
+  int     exposedCount_ = 0;
+
   // ---- topic builders -----------------------------------------------------
   std::string statusTopic() const;
   std::string hubStateTopic() const;
   std::string scanTopic() const;
+  std::string newGroupTopic() const;   // "New group" button command topic
   std::string lightStateTopic(uint8_t n) const;
   std::string lightSetTopic(uint8_t n) const;
   std::string lightAvtyTopic(uint8_t n) const;
+  std::string groupStateTopic(uint8_t gid) const;
   std::string discoveryTopic(const std::string& uid) const;
+  // prototype: per-light group-assignment select
+  std::string lightGroupStateTopic(uint8_t n) const;   // = the light's current group name
+  std::string lightGroupSetTopic(uint8_t n) const;     // = a group NAME -> assignGroup()
 
   // ---- publishing (retained QoS1, only while connected) -------------------
   void pub(const std::string& topic, const std::string& payload, bool retain);
@@ -120,10 +151,21 @@ class HaBridge {
   void publishHubState();
   void publishAll();                        // connect-time: everything
   void purgeBulb(uint8_t n);                // discovery + state + avty
+  // group entities (a membered group = an HA light; the default bucket included)
+  std::string groupDiscoveryJson(uint8_t gid) const;
+  void publishGroup(uint8_t gid);           // discovery + state
+  void purgeGroup(uint8_t gid);             // discovery + state (empty retained)
+  void reconcileGroups();                   // publish membered, purge de-exposed
+  // prototype: per-light group-assignment select
+  void republishBulbSelects();              // refresh every bulb's select (options + state)
+  bool lightGroupName(uint8_t n, std::string& out) const;   // the light's current group name
+  bool gidByName(const std::string& name, uint8_t& out) const;  // group NAME -> gid
 
   // ---- event routing (esp-mqtt task context) -------------------------------
   static void onEvent(void* arg, esp_event_base_t base, int32_t id, void* data);
   void subscribeAll();
   void handleData(const esp_mqtt_event_t* e);
   void applyLightCommand(uint8_t n, const std::string& body);
+  void applyGroupCommand(uint8_t gid, const std::string& body);
+  void applyAssignCommand(uint8_t n, const std::string& body);  // prototype: select -> assignGroup
 };

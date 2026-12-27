@@ -203,7 +203,7 @@ static esp_err_t apiFactoryResetHandler(httpd_req_t *req) {
 //    s_name s_ssid s_pass s_mhost s_mport s_muser s_mpass s_mclient s_mname
 //    s_scandur
 //    per light i: l<i>_num l<i>_id l<i>_nm l<i>_mac l<i>_type l<i>_on
-//                 l<i>_bri l<i>_r l<i>_g l<i>_b l<i>_ct l<i>_cm
+//                 l<i>_bri l<i>_r l<i>_g l<i>_b l<i>_ct l<i>_cm l<i>_gid
 //  Built as a flat cJSON object (same shape) — cJSON owns the escaping; the
 //  restore side still reads it back with the tiny apiJson* readers.
 // ----------------------------------------------------------------------------
@@ -255,6 +255,7 @@ static esp_err_t apiBackupHandler(httpd_req_t *req) {
     cJSON_AddNumberToObject(o, (String(key) + "b").c_str(), (int)l.rgbB);
     cJSON_AddNumberToObject(o, (String(key) + "ct").c_str(), (int)l.ct);
     cJSON_AddNumberToObject(o, (String(key) + "cm").c_str(), (int)l.colorMode);
+    cJSON_AddNumberToObject(o, (String(key) + "gid").c_str(), (int)l.gid); // group membership
   }
   apiSendCJson(req, 200, o);
   return ESP_OK;
@@ -331,6 +332,10 @@ static esp_err_t apiRestoreHandler(httpd_req_t *req) {
     l.rgbB       = (uint8_t)apiJsonInt(body, (String(key) + "b").c_str());
     l.ct         = (uint16_t)apiJsonInt(body, (String(key) + "ct").c_str());
     l.colorMode  = (uint8_t)apiJsonInt(body, (String(key) + "cm").c_str());
+    // Group membership: an old backup (pre-group) lacks the field → apiJsonInt
+    // returns -1 → default to the standard group (1) rather than 255.
+    int gid = apiJsonInt(body, (String(key) + "gid").c_str());
+    l.gid      = (gid >= 0) ? (uint8_t)gid : 1;
     l.isRegistered = true;
     lights.push_back(l);
   }

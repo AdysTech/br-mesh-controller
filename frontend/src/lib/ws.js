@@ -6,7 +6,11 @@
 //
 // Reconnect: exponential backoff 1/2/4/8 s, cap 30 s (BRIDGE_PLAN §6).
 
-const MAX_RING = 500;
+// Browser-side capture ring — this is the window a saved capture is cut from.
+// Keep it large: it's cheap JS memory in the tab (not on the ESP), and a
+// multi-action protocol capture (assign + group colour + CT + RGB) needs well
+// more than a few hundred frames to include every command we want to decode.
+const MAX_RING = 20000;
 
 const ring = [];
 const listeners = new Set();

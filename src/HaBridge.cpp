@@ -36,34 +36,44 @@ std::string jsonOut(cJSON* root) {
   return out;
 }
 
-/// A light's retained state JSON — the exact shape HA's `schema:"json"` light
-/// reads (and the shape HA itself sends to the /set topic: uppercase "ON"/"OFF"
-/// and an object `{"r","g","b"}` colour). Emit a clean state: uppercase ON/OFF,
-/// brightness on the HA 0-255 scale (the wire is 0-127), and ONLY the active
-/// colour attribute — the RGB object when colour_mode is "rgb", mireds when it
-/// is "color_temp".
-std::string lightStateJson(const LightDevice& l) {
+/// A light's OR a group's retained state JSON — the exact shape HA's
+/// `schema:"json"` light reads (and the shape HA itself sends to the /set topic:
+/// uppercase "ON"/"OFF" and an object `{"r","g","b"}` colour). Emit a clean state:
+/// uppercase ON/OFF, brightness on the HA 0-255 scale (the wire is 0-127), and ONLY
+/// the active colour attribute — the RGB object when colour_mode is "rgb", mireds
+/// when it is "color_temp". Shared by the per-bulb and per-group entities: both
+/// carry the same 7 state fields (LightDevice and GroupInfo agree).
+std::string stateJsonBody(bool on, uint8_t brightness, uint8_t colorMode,
+                          uint8_t r, uint8_t g, uint8_t b, uint16_t ct) {
   cJSON* j = cJSON_CreateObject();
   if (!j) return {};
-  cJSON_AddStringToObject(j, "state", l.on ? "ON" : "OFF");
-  if (l.on) {
-    cJSON_AddNumberToObject(j, "brightness", (int)l.brightness * 255 / 127);
-    if (l.colorMode == 1) {
+  cJSON_AddStringToObject(j, "state", on ? "ON" : "OFF");
+  if (on) {
+    cJSON_AddNumberToObject(j, "brightness", (int)brightness * 255 / 127);
+    if (colorMode == 1) {
       // Active mode is RGB: send the colour-wheel value as the object form HA
       // uses, omit color_temp so HA never sees a conflicting colour.
       cJSON* c = cJSON_AddObjectToObject(j, "color");
-      cJSON_AddNumberToObject(c, "r", (int)l.rgbR);
-      cJSON_AddNumberToObject(c, "g", (int)l.rgbG);
-      cJSON_AddNumberToObject(c, "b", (int)l.rgbB);
+      cJSON_AddNumberToObject(c, "r", (int)r);
+      cJSON_AddNumberToObject(c, "g", (int)g);
+      cJSON_AddNumberToObject(c, "b", (int)b);
       cJSON_AddStringToObject(j, "color_mode", "rgb");
     } else {
       // Active mode is colour temperature (the white LED): send mireds, omit the
       // colour. colourMode 0 (never set) defaults to the white LED.
-      cJSON_AddNumberToObject(j, "color_temp", 1000000 / (l.ct ? (int)l.ct : 4000));
+      cJSON_AddNumberToObject(j, "color_temp", 1000000 / (ct ? (int)ct : 4000));
       cJSON_AddStringToObject(j, "color_mode", "color_temp");
     }
   }
   return jsonOut(j);
+}
+
+std::string lightStateJson(const LightDevice& l) {
+  return stateJsonBody(l.on, l.brightness, l.colorMode, l.rgbR, l.rgbG, l.rgbB, l.ct);
+}
+
+std::string groupStateJson(const GroupInfo& g) {
+  return stateJsonBody(g.on, g.brightness, g.colorMode, g.rgbR, g.rgbG, g.rgbB, g.ct);
 }
 
 } // namespace
@@ -74,9 +84,13 @@ std::string lightStateJson(const LightDevice& l) {
 std::string HaBridge::statusTopic() const      { return "brmesh/" + ctrlId_ + "/status"; }
 std::string HaBridge::hubStateTopic() const    { return "brmesh/" + ctrlId_ + "/state"; }
 std::string HaBridge::scanTopic() const        { return "brmesh/" + ctrlId_ + "/scan"; }
+std::string HaBridge::newGroupTopic() const    { return "brmesh/" + ctrlId_ + "/newgroup"; }
 std::string HaBridge::lightStateTopic(uint8_t n) const { return "brmesh/" + ctrlId_ + "/l" + std::to_string(n) + "/state"; }
 std::string HaBridge::lightSetTopic(uint8_t n)  const { return "brmesh/" + ctrlId_ + "/l" + std::to_string(n) + "/set"; }
 std::string HaBridge::lightAvtyTopic(uint8_t n) const { return "brmesh/" + ctrlId_ + "/l" + std::to_string(n) + "/availability"; }
+std::string HaBridge::groupStateTopic(uint8_t gid) const { return "brmesh/" + ctrlId_ + "/g" + std::to_string(gid) + "/state"; }
+std::string HaBridge::lightGroupStateTopic(uint8_t n) const { return "brmesh/" + ctrlId_ + "/l" + std::to_string(n) + "/group"; }
+std::string HaBridge::lightGroupSetTopic(uint8_t n) const { return "brmesh/" + ctrlId_ + "/l" + std::to_string(n) + "/group_set"; }
 std::string HaBridge::discoveryTopic(const std::string& uid) const { return "homeassistant/device/" + uid + "/config"; }
 
 // ============================================================================
@@ -147,6 +161,14 @@ std::string HaBridge::hubDiscoveryJson() const {
   cJSON_AddStringToObject(btn, "uniq_id", (ctrlId_ + "_scan_btn").c_str());
   cJSON_AddStringToObject(btn, "name", "Start scan");
   cJSON_AddStringToObject(btn, "cmd_t", (base + "scan").c_str());
+
+  // newgrp_btn — the button that creates a new (auto-named) group. The board
+  // owns gid assignment + the name ("Group <gid>"), so the press carries nothing.
+  cJSON* btn2 = cJSON_AddObjectToObject(cmps, "newgrp_btn");
+  cJSON_AddStringToObject(btn2, "p", "button");
+  cJSON_AddStringToObject(btn2, "uniq_id", (ctrlId_ + "_newgrp_btn").c_str());
+  cJSON_AddStringToObject(btn2, "name", "New group");
+  cJSON_AddStringToObject(btn2, "cmd_t", (base + "newgroup").c_str());
 
   // The five diagnostic sensors all read the hub state topic via value_json.<key>.
   auto sensor = [this, cmps, &stateT](const char* key, const char* suffix,
@@ -227,6 +249,21 @@ std::string HaBridge::bulbDiscoveryJson(const LightDevice& l) const {
   cJSON_AddNumberToObject(light, "min_mirs", 166);
   cJSON_AddNumberToObject(light, "max_mirs", 370);
 
+  // "cmps.select" — PROTOTYPE: the per-light group-assignment selector. A select
+  // component on the SAME bulb device, so HA shows it under the bulb. Options =
+  // the current group names (re-published on group CRUD); state = this light's
+  // current group name; command = a group name -> assignGroup(). `ops` is the
+  // HA short key for `options`. Isolated — remove this block to drop the feature.
+  cJSON* sel = cJSON_AddObjectToObject(cJSON_AddObjectToObject(root, "cmps"), "select");
+  cJSON_AddStringToObject(sel, "p", "select");
+  cJSON_AddStringToObject(sel, "name", "Group");
+  cJSON_AddStringToObject(sel, "uniq_id", (devId + "_grp").c_str());
+  cJSON_AddStringToObject(sel, "stat_t", lightGroupStateTopic(l.number).c_str());
+  cJSON_AddStringToObject(sel, "cmd_t", lightGroupSetTopic(l.number).c_str());
+  cJSON* ops = cJSON_AddArrayToObject(sel, "ops");
+  for (const auto& kv : mesh_.groups())
+    cJSON_AddItemToArray(ops, cJSON_CreateString(kv.second.name.c_str()));
+
   return jsonOut(root);
 }
 
@@ -275,8 +312,12 @@ void HaBridge::publishAll() {
     pub(lightAvtyTopic(l.number), "online", true);
     publishBulbDiscovery(l);
     pub(lightStateTopic(l.number), lightStateJson(l), true);
+    std::string gname;                 // prototype: select state (this light's group)
+    if (lightGroupName(l.number, gname))
+      pub(lightGroupStateTopic(l.number), gname, true);
   }
-  LOGF("MQTT: discovery + state published (hub + %d bulb(s))", mesh_.lightCount());
+  reconcileGroups();   // membered groups as HA lights (publish membered, purge stale)
+  LOGF("MQTT: discovery + state published (hub + %d bulb(s) + groups)", mesh_.lightCount());
 }
 
 void HaBridge::purgeBulb(uint8_t n) {
@@ -284,7 +325,127 @@ void HaBridge::purgeBulb(uint8_t n) {
   // the bulb's availability rides in the hub status (already covered).
   purge(discoveryTopic(ctrlId_ + "_l" + std::to_string(n)));
   purge(lightStateTopic(n));
+  purge(lightGroupStateTopic(n));   // prototype: the group-assignment select state
   LOGF("MQTT: purged bulb #%u from HA", n);
+}
+
+// ---- group entities (a membered group = an HA light) -----------------------
+std::string HaBridge::groupDiscoveryJson(uint8_t gid) const {
+  // Same device-discovery schema as the bulbs: a `schema:"json"` light whose
+  // identity is the gid (stable — NOT the name, which is user-editable). The
+  // group's availability is just the hub status (a group is a virtual entity: it's
+  // "available" when the controller is up) — no per-group avty topic.
+  const auto& gs = mesh_.groups();
+  auto it = gs.find(gid);
+  const std::string gname = (it != gs.end()) ? it->second.name
+                                             : (std::string("Group ") + std::to_string(gid));
+  const std::string devId = ctrlId_ + "_g" + std::to_string(gid);
+  const std::string base  = "brmesh/" + ctrlId_ + "/";
+  const std::string sub   = base + "g" + std::to_string(gid) + "/";
+
+  cJSON* root = cJSON_CreateObject();
+  if (!root) return {};
+
+  cJSON* o = cJSON_AddObjectToObject(root, "o");
+  cJSON_AddStringToObject(o, "name", "brmesh");
+  cJSON_AddStringToObject(o, "sw", FIRMWARE_VERSION);
+
+  cJSON* dev = cJSON_AddObjectToObject(root, "dev");
+  cJSON* ids = cJSON_AddArrayToObject(dev, "ids");
+  cJSON_AddItemToArray(ids, cJSON_CreateString(devId.c_str()));
+  cJSON_AddStringToObject(dev, "name", gname.c_str());
+  cJSON_AddStringToObject(dev, "via_device", ctrlId_.c_str());
+  cJSON_AddStringToObject(dev, "mf", "BRMesh");
+  cJSON_AddStringToObject(dev, "mdl", "BRMesh group");
+
+  // Availability: just the hub status (avty_mode "all").
+  cJSON* avty = cJSON_AddArrayToObject(root, "avty");
+  cJSON* av0 = cJSON_CreateObject();
+  cJSON_AddStringToObject(av0, "t", (base + "status").c_str());
+  cJSON_AddItemToArray(avty, av0);
+  cJSON_AddStringToObject(root, "avty_mode", "all");
+
+  cJSON* light = cJSON_AddObjectToObject(cJSON_AddObjectToObject(root, "cmps"), "light");
+  cJSON_AddStringToObject(light, "p", "light");
+  cJSON_AddStringToObject(light, "name", gname.c_str());
+  cJSON_AddStringToObject(light, "uniq_id", devId.c_str());
+  cJSON_AddStringToObject(light, "stat_t", (sub + "state").c_str());
+  cJSON_AddStringToObject(light, "cmd_t", (sub + "set").c_str());
+  cJSON_AddStringToObject(light, "schema", "json");
+  cJSON* clrm = cJSON_AddArrayToObject(light, "sup_clrm");
+  cJSON_AddItemToArray(clrm, cJSON_CreateString("rgb"));
+  cJSON_AddItemToArray(clrm, cJSON_CreateString("color_temp"));
+  cJSON_AddNumberToObject(light, "min_mirs", 166);
+  cJSON_AddNumberToObject(light, "max_mirs", 370);
+
+  return jsonOut(root);
+}
+
+void HaBridge::publishGroup(uint8_t gid) {
+  const auto& gs = mesh_.groups();
+  auto it = gs.find(gid);
+  if (it == gs.end()) return;
+  pub(discoveryTopic(ctrlId_ + "_g" + std::to_string(gid)), groupDiscoveryJson(gid), true);
+  pub(groupStateTopic(gid), groupStateJson(it->second), true);
+  LOGF("MQTT: group %u '%s' available in HA", gid, it->second.name.c_str());
+}
+
+void HaBridge::purgeGroup(uint8_t gid) {
+  // Empty retained payloads drop the discovery entry + retained state (the
+  // group's availability is the hub status, so nothing extra to clear).
+  purge(discoveryTopic(ctrlId_ + "_g" + std::to_string(gid)));
+  purge(groupStateTopic(gid));
+  LOGF("MQTT: purged group %u from HA (empty or deleted)", gid);
+}
+
+/// Reconcile the HA group entities to the current membership: publish the membered
+/// groups not yet exposed, purge the exposed groups that lost membership or were
+/// deleted, and re-assert state for the rest (safety net against a dropped publish).
+/// Idempotent — safe from connect, any group hook, or the loop cadence. A group is
+/// exposed iff it has >=1 registered light (the default bucket gid 1 included); an
+/// empty group is hidden, like the SPA.
+void HaBridge::reconcileGroups() {
+  if (!enabled_ || !connected_) return;
+
+  const auto& gs = mesh_.groups();
+  bool membered[256] = { false };
+  for (const auto& kv : gs) {
+    std::vector<uint8_t> mems;
+    if (mesh_.groupMembers(kv.first, mems) > 0)
+      membered[kv.first] = true;
+  }
+
+  // Expose (discovery + state) every membered group not yet published.
+  for (const auto& kv : gs) {
+    const uint8_t gid = kv.first;
+    if (!membered[gid]) continue;
+    bool exposed = false;
+    for (int i = 0; i < exposedCount_; i++)
+      if (exposedGids_[i] == gid) { exposed = true; break; }
+    if (!exposed) {
+      publishGroup(gid);
+      if (exposedCount_ < (int)(sizeof(exposedGids_) / sizeof(exposedGids_[0])))
+        exposedGids_[exposedCount_++] = gid;
+    }
+  }
+
+  // Re-assert state for all still-exposed membered groups.
+  for (int i = 0; i < exposedCount_; i++) {
+    const uint8_t gid = exposedGids_[i];
+    if (!membered[gid]) continue;
+    auto it = gs.find(gid);
+    if (it != gs.end())
+      pub(groupStateTopic(gid), groupStateJson(it->second), true);
+  }
+
+  // Purge exposed groups that are no longer membered (last light left, or deleted).
+  for (int i = 0; i < exposedCount_; i++) {
+    const uint8_t gid = exposedGids_[i];
+    if (membered[gid]) continue;
+    purgeGroup(gid);
+    exposedGids_[i] = exposedGids_[--exposedCount_];   // swap-with-last keeps it compact
+    i--;
+  }
 }
 
 // ============================================================================
@@ -372,9 +533,14 @@ void HaBridge::begin(const Settings& s) {
 void HaBridge::subscribeAll() {
   if (!client_) return;
   esp_mqtt_client_subscribe(client_, scanTopic().c_str(), 1);
+  esp_mqtt_client_subscribe(client_, newGroupTopic().c_str(), 1);
   // One wildcard covers every bulb (current + future): brmesh/<ctrl_id>/+/set.
   esp_mqtt_client_subscribe(client_,
                             ("brmesh/" + ctrlId_ + "/+/set").c_str(), 1);
+  // Per-light group-assignment select (Phase 3b): brmesh/<ctrl_id>/l<n>/group_set.
+  // The /+/set wildcard above does NOT reach this two-level topic, so subscribe it.
+  esp_mqtt_client_subscribe(client_,
+                            ("brmesh/" + ctrlId_ + "/+/group_set").c_str(), 1);
   // HA (re)announcing itself: trigger the full re-publish.
   esp_mqtt_client_subscribe(client_, "homeassistant/status", 1);
 }
@@ -426,6 +592,15 @@ void HaBridge::handleData(const esp_mqtt_event_t* e) {
     mesh_.requestScan(loadSettings().scanSec);  // the operator-configured window
     return;
   }
+  if (topic == newGroupTopic()) {
+    LOGF("MQTT: new group requested from HA");
+    uint8_t gid = 0;
+    if (mesh_.groupCreate("", gid))
+      LOGF("MQTT: created group %u — onGroupChanged_ re-publishes the HA selects", gid);
+    else
+      LOGE("MQTT: could not create a new group (no free gid?)");
+    return;
+  }
   // brmesh/<ctrl_id>/l<n>/set — extract <n>.
   const std::string prefix = "brmesh/" + ctrlId_ + "/l";
   if (topic.rfind(prefix, 0) == 0 && topic.size() > prefix.size() + 4 &&
@@ -434,6 +609,26 @@ void HaBridge::handleData(const esp_mqtt_event_t* e) {
     const long n = strtol(topic.c_str() + prefix.size(), &endp, 10);
     if (n >= 1 && n <= 255 && (endp && *endp == '/'))
       applyLightCommand((uint8_t)n, payload);
+    return;
+  }
+  // PROTOTYPE: brmesh/<ctrl_id>/l<n>/group_set — a group NAME -> assignGroup().
+  // (Distinct suffix from "/set" above, so the two never collide.)
+  if (topic.rfind(prefix, 0) == 0 && topic.size() >= prefix.size() + 10 &&
+      topic.compare(topic.size() - 10, 10, "/group_set") == 0) {
+    char* endp = nullptr;
+    const long n = strtol(topic.c_str() + prefix.size(), &endp, 10);
+    if (n >= 1 && n <= 255 && (endp && *endp == '/'))
+      applyAssignCommand((uint8_t)n, payload);
+    return;
+  }
+  // brmesh/<ctrl_id>/g<gid>/set — extract <gid> (a group control = one frame).
+  const std::string gprefix = "brmesh/" + ctrlId_ + "/g";
+  if (topic.rfind(gprefix, 0) == 0 && topic.size() > gprefix.size() + 4 &&
+      topic.compare(topic.size() - 4, 4, "/set") == 0) {
+    char* endp = nullptr;
+    const long gid = strtol(topic.c_str() + gprefix.size(), &endp, 10);
+    if (gid >= 1 && gid <= 255 && (endp && *endp == '/'))
+      applyGroupCommand((uint8_t)gid, payload);
   }
 }
 
@@ -507,6 +702,128 @@ void HaBridge::applyLightCommand(uint8_t n, const std::string& body) {
     pub(lightStateTopic(n), lightStateJson(*l), true);
 }
 
+/// HA group command (schema:json) — the group analog of applyLightCommand:
+/// {"state":"ON|OFF|TOGGLE","brightness":0-255,"color":{"r","g","b"},
+/// "color_temp":<mireds>,"color_mode":"rgb"|"color_temp"}. Each field is
+/// INDEPENDENT (HA sends them together) and stamps the group's believed state; ONE
+/// group frame carries the full stamped state (drainGroupCommands). Order: state,
+/// then brightness, then colour (wins) or CT — mirrors applyLightCommand.
+void HaBridge::applyGroupCommand(uint8_t gid, const std::string& body) {
+  cJSON* root = cJSON_Parse(body.c_str());
+  if (!root) {
+    LOGE("MQTT: group %u set — unparseable JSON: %.120s", gid, body.c_str());
+    return;
+  }
+  // HA `schema:"json"` sends uppercase "ON"/"OFF" (or "TOGGLE"); normalise.
+  std::string st;
+  if (const cJSON* s = cJSON_GetObjectItem(root, "state");
+      s && cJSON_IsString(s) && s->valuestring) {
+    st = s->valuestring;
+    for (auto& c : st) c = (char)tolower((unsigned char)c);
+  }
+  const cJSON* briItem = cJSON_GetObjectItem(root, "brightness");   // 0-255, absent = -1
+  const cJSON* ctItem  = cJSON_GetObjectItem(root, "color_temp");    // mireds, absent = -1
+  const int bri    = (briItem && cJSON_IsNumber(briItem)) ? (int)briItem->valuedouble : -1;
+  const int mireds = (ctItem  && cJSON_IsNumber(ctItem))  ? (int)ctItem->valuedouble  : -1;
+  uint8_t r = 0, g = 0, bl = 0;
+  bool hasColor = false;
+  if (const cJSON* col = cJSON_GetObjectItem(root, "color"); col && cJSON_IsObject(col)) {
+    auto pick = [](const cJSON* o, const char* k) -> int {
+      const cJSON* v = cJSON_GetObjectItem(o, k);
+      return (v && cJSON_IsNumber(v)) ? (int)v->valuedouble : -1;
+    };
+    const int ri = pick(col, "r"), gi = pick(col, "g"), bi = pick(col, "b");
+    if (ri >= 0 && gi >= 0 && bi >= 0) {
+      r = (uint8_t)ri; g = (uint8_t)gi; bl = (uint8_t)bi; hasColor = true;
+    }
+  }
+  cJSON_Delete(root);
+  LOGD("MQTT: group %u set state=%s bri=%d mireds=%d rgb=%d",
+       gid, st.c_str(), bri, mireds, (int)hasColor);
+
+  bool on;
+  if (st == "toggle") {
+    // Baseline = the group's current believed state (a group is a virtual entity,
+    // so there's no physical bulb to read — the last command IS the state).
+    const auto& gs = mesh_.groups();
+    auto it = gs.find(gid);
+    on = (it != gs.end()) ? !it->second.on : true;
+  } else if (st == "off") {
+    on = false;
+  } else {
+    on = true;    // "on", or no explicit state but a field is present
+  }
+  mesh_.groupState(gid, on);
+  if (on) {
+    if (bri >= 0)
+      mesh_.groupBrightness(gid, (uint8_t)(bri * 127 / 255));
+    if (hasColor) {
+      mesh_.groupRgb(gid, r, g, bl);
+    } else if (mireds > 0) {
+      uint32_t k = 1000000UL / (uint32_t)mireds;
+      if (k < 2700) k = 2700;
+      if (k > 6000) k = 6000;
+      mesh_.groupColorTemp(gid, (uint16_t)k);
+    }
+  }
+  // Re-assert the fresh believed group state (pulls the entity out of "Unknown",
+  // keeps the popup in sync). reconcileGroups / loop() also re-assert on a cadence.
+  const auto& gs = mesh_.groups();
+  auto it = gs.find(gid);
+  if (it != gs.end())
+    pub(groupStateTopic(gid), groupStateJson(it->second), true);
+}
+
+// ---- PROTOTYPE: per-light group-assignment select --------------------------
+/// The light's current group name ("" if the light or its group is unknown).
+bool HaBridge::lightGroupName(uint8_t n, std::string& out) const {
+  LightDevice* l = mesh_.findLightByNumber(n);
+  if (!l) return false;
+  auto it = mesh_.groups().find(l->gid);
+  if (it == mesh_.groups().end()) return false;
+  out = it->second.name;
+  return true;
+}
+
+/// Map a group NAME back to its gid (first match — group names are user-editable
+/// and not guaranteed unique; fine for this prototype).
+bool HaBridge::gidByName(const std::string& name, uint8_t& out) const {
+  for (const auto& kv : mesh_.groups())
+    if (kv.second.name == name) { out = kv.first; return true; }
+  return false;
+}
+
+/// Re-publish every bulb's select component: the `ops` (options) list can change
+/// on group create/rename/delete, and the per-bulb STATE (which group) changes on
+/// an assignment — groupChanged() conflates both, so refresh all of both. Idempotent.
+void HaBridge::republishBulbSelects() {
+  if (!enabled_ || !connected_) return;
+  for (const auto& l : mesh_.lights()) {
+    if (!l.isRegistered) continue;
+    publishBulbDiscovery(l);              // refresh the options list
+    std::string nm;
+    if (lightGroupName(l.number, nm))
+      pub(lightGroupStateTopic(l.number), nm, true);
+  }
+}
+
+/// PROTOTYPE: HA select publishes the chosen option (a group NAME) as the payload.
+/// Map it to a gid and assign the light — one FastCon ASSIGN frame (0x21). The
+/// resulting onGroupChanged hook fires republishBulbSelects() + reconcileGroups().
+void HaBridge::applyAssignCommand(uint8_t n, const std::string& body) {
+  std::string name = body;   // trim trailing whitespace/newlines HA may send
+  while (!name.empty() && (name.back() == '\n' || name.back() == '\r' ||
+                           name.back() == ' ' || name.back() == '\t'))
+    name.pop_back();
+  uint8_t gid = 0;
+  if (!gidByName(name, gid)) {
+    LOGE("MQTT: assign #%u — no group named '%s'", n, name.c_str());
+    return;
+  }
+  LOGD("MQTT: assign #%u -> group %u ('%s')", n, gid, name.c_str());
+  mesh_.assignGroup(n, gid);
+}
+
 // ============================================================================
 //  MeshController hooks
 // ============================================================================
@@ -516,6 +833,9 @@ void HaBridge::bulbRegistered(LightDevice& l) {
     pub(lightAvtyTopic(l.number), "online", true);
     publishBulbDiscovery(l);
     pub(lightStateTopic(l.number), lightStateJson(l), true);
+    std::string gname;                 // prototype: select state (this light's group)
+    if (lightGroupName(l.number, gname))
+      pub(lightGroupStateTopic(l.number), gname, true);
   }
   LOGF("MQTT: bulb #%u '%s' available in HA", l.number, l.name.c_str());
 }
@@ -552,6 +872,26 @@ void HaBridge::notifyScanState(bool scanning) {
   // fires (it's driven from MeshController::loop() at the exact transition).
   publishHubState();
   LOGF("MQTT: hub state refreshed (scan %s)", scanning ? "scanning" : "idle");
+}
+
+void HaBridge::groupChanged(uint8_t gid) {
+  // A member moved in/out, a group created, or a rename — membership (and hence
+  // exposure) may have changed, so reconcile the whole set (idempotent). Also
+  // refresh the per-light assignment selects: the options list changes on
+  // create/rename/delete, and the selected group changes on assignment.
+  if (!enabled_) return;
+  reconcileGroups();
+  republishBulbSelects();
+  LOGF("MQTT: group %u changed — HA group entities reconciled", gid);
+}
+
+void HaBridge::groupDeleted(uint8_t gid) {
+  // The group is gone: reconcile purges its entity if it was exposed, and exposes
+  // a freed member's new home (usually the default gid 1) if it's now membered.
+  if (!enabled_) return;
+  reconcileGroups();
+  republishBulbSelects();   // options list shrank; freed lights' selection updated
+  LOGF("MQTT: group %u deleted — HA group entities reconciled", gid);
 }
 
 // ============================================================================
@@ -593,6 +933,9 @@ void HaBridge::loop() {
     if (!l.isRegistered) continue;
     pub(lightStateTopic(l.number), lightStateJson(l), true);
   }
+  // Same safety net for group entities: re-assert membered-group state and pick
+  // up any membership change (a light assigned in/out) the group hooks didn't.
+  reconcileGroups();
 }
 
 void HaBridge::updateSettings(const Settings& s) {

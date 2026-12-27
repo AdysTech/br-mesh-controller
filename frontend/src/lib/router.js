@@ -15,6 +15,7 @@ export function go(key) {
 // Nav order is the task order: control first, then setup, then debugging.
 export const NAV = [
   ['lights', 'Lights'],
+  ['groups', 'Groups'],
   ['config', 'Config'],
   ['console', 'Console'],
   ['info', 'Info'],

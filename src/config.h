@@ -35,6 +35,13 @@
 #define CMD_QUEUE_SIZE   64
 #define T_TX_MS          150
 #define CMD_REPEAT       2
+// Assign/unassign one-shots (0x21 frames) pending in the loop drain. A group
+// delete unassigns every member, so this must hold the biggest plausible group.
+#define ASSIGN_QUEUE_SIZE 16
+// Resync plan (P2.9 group optimization): named groups (gid ≥ 2) that agreed to a
+// single state in this tick, drained as ONE group frame each. Bounded by the
+// number of named groups, which is small — 16 is ample.
+#define RESYNC_QUEUE_SIZE 16
 
 // --- MQTT reconnect backoff (Phase 3) -------------------------------------------
 // esp-mqtt retries a failed connect every network.reconnect_timeout_ms (10 s)

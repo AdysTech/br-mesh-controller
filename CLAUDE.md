@@ -1,11 +1,15 @@
 # CLAUDE.md — BRMesh → Home Assistant controller (ESP32-S3)
 
 ESP32-S3 firmware that bridges **BRGD/BRMesh BLE lights** into **Home Assistant**
-over MQTT. **Phases 0–3 implemented** (single build, one env): BLE FastCon engine +
+over MQTT. **Phases 0–4 implemented + group control** (single build, one env): BLE FastCon engine +
 serial console + WiFi STA with **Improv BLE** provisioning + **web shell**
-(HTTP `/api/*` + WS `/ws/log`) + **Svelte SPA** (Lights/Config/Console/Info) +
+(HTTP `/api/*` + WS `/ws/log`) + **Svelte SPA** (Lights/Groups/Config/Console/Info) +
+**group control** (one FastCon frame to a gid drives every member bulb — `src/web/ApiGroups.*`; every light always in a group, gid 1 = default) +
 **HA bridge** (standard device-based MQTT discovery, `src/HaBridge.*`; live-broker
-verification pending).
+verification pending). **OTA** (A/B-safe firmware
+self-update + SPA image swap over HTTP (`src/web/ApiOta.*`, `src/SpaSlot.*`) —
+SHA-256 digest verify, `esp_ota_set_boot_partition` + `mark_app_valid` auto-rollback,
+SPA A/B via an NVS active-slot flag.
 
 **Read the siblings before touching code — they are the sources of truth:**
 - [protocol.md](protocol.md) — the FastCon air protocol, byte-level (framing,
@@ -22,10 +26,11 @@ toolchain.
 - [src/HaBridge.{h,cpp}](src/HaBridge.h) — Phase 3 HA bridge: one esp-mqtt client, all device-based discovery/state publishing behind it (hub + per-bulb), the `mname` identity (`dev.cu` always derived = `http://<board IP>/`)
 - [src/main.cpp](src/main.cpp) — thin app shell: setup/loop + §5 boot gate (NVS creds → STA → Improv)
 - [src/settings.{h,cpp}](src/settings.h) — NVS-backed settings (creds, name, MQTT) · [src/statusled.{h,cpp}](src/statusled.h) — WS2812 status LED (native `rgbLedWrite`)
+- [src/SpaSlot.{h,cpp}](src/SpaSlot.h) — Phase 4: the active SPA slot flag (NVS ns `"spa"`, default 0=spa_a); the A/B commit + auto-flip fallback when the active slot is empty
 - [src/protocol.{h,cpp}](src/protocol.h) — FastCon byte codec (unchanged) · [src/light.h](src/light.h) — shared `LightDevice`
 - [src/FirmwareVersion.h](src/FirmwareVersion.h) — single source of truth for the version (bump per phase — lora-relay convention)
-- [src/web/](src/web/) — web shell: `WebLog` ring buffer · `ApiHttp` helpers · `WebServer` (httpd, routes, SPA handler, `/ws/log`) · `ApiLights` (scan + light ops) · `ApiSystem` (config/provision/reset/raw)
-- [frontend/](frontend/) — Svelte 5 SPA (Phase 2): `src/pages/` (Lights · Config · Console · Info), `src/lib/` (api · ws · router), `e2e/` (puppeteer smoke)
+- [src/web/](src/web/) — web shell: `WebLog` ring buffer · `ApiHttp` helpers · `WebServer` (httpd, routes, SPA handler, `/ws/log`) · `ApiLights` (scan + light ops) · `ApiGroups` (group control + assign — protocol.md §2.7) · `ApiSystem` (config/provision/reset/raw) · `ApiOta` (POST `/api/ota/firmware` · POST `/api/ota/spa` · GET `/api/ota/status`)
+- [frontend/](frontend/) — Svelte 5 SPA (Phase 2): `src/pages/` (Lights · Groups · Config · Console · Info), `src/lib/` (api · ws · router), `e2e/` (puppeteer smoke)
 
 ---
 
@@ -40,7 +45,7 @@ toolchain.
 - **Factory key** (what fresh bulbs ship with) = `5E 36 7B C4`, riding in the
   clear in the factory-identity advertisement (protocol.md §2.6) — that is what
   makes SET_KEY possible.
-- Expose **each light individually** as an HA entity. No group APIs.
+- Expose **each light individually** as an HA entity (the HA bridge is per-light; group-as-HA-entity is a deferred Phase 3). Group **control** is a separate engine feature — one frame to a gid drives every member (protocol.md §2.7) — and does not change the per-light HA exposure.
 - **Persistent boot:** key + light list in NVS (`brmesh` namespace); on boot,
   restore them (no re-keying) and key **only new** factory-keyed bulbs.
 - **Bulb reset = the boot-time pairing window (no physical reset).** A bulb *persists*
@@ -120,17 +125,20 @@ commands above are rejected ("engine offline (provisioning mode)"). `prov`,
 - **One board, one build** (`waveshare_esp32_s3_zero`). `build_src_filter` in
   [platformio.ini](platformio.ini) scopes it to `main.cpp` + `protocol.cpp` +
   `MeshController.cpp` + `console.cpp` + `settings.cpp` + `statusled.cpp` +
-  `web/*` (+ the shared `light.h`). There is no separate POC / `ENABLE_WIFI=0`
+  `SpaSlot.cpp` + `web/*` (incl. `ApiOta`) (+ the shared `light.h`). There is no
+  separate POC / `ENABLE_WIFI=0`
   build — the flag is gone.
 - **Partitions (lora-relay shape, 4 MB):** dual OTA slots (1.81 MB each) + A/B
   spiffs SPA slots (96 KB; `spa_a` active — `board_build.filesystem_partition`).
   FS partitions must be **`data, spiffs`** — this core's LittleFS does NOT
   mount a `data, fat` partition (verified; lora-relay uses spiffs).
-  `pio run -t uploadfs` flashes the SPA slot (Phase 2).
+  `-t buildfs` packages `data/` → `littlefs.bin`; the board is network-only, so the
+  SPA is actually flashed over `POST /api/ota/spa` (§6b), not `-t uploadfs`.
 - **Verify from this host:** the board is `192.168.40.51` on VLAN 40 — mDNS
   (`.local`) does NOT cross VLANs here. Use the bare hostname:
   `curl http://brmesh/api/status` (resolves via the `nammane.home.arpa`
   search domain) or the IP directly.
+- **Standing access — the board is network-only now:** plain USB power, no host serial data link, so `/dev/ttyACM*` isn't present on this host and `pio -t upload` can't reach it over CDC. Reach it over `http://brmesh`: **logs** come from the web log stream (the `WebLog` ring buffer over WS `/ws/log` — what the SPA Console page subscribes to), **firmware** updates go over `POST /api/ota/firmware` or a manual serial flash when it's on a data port, and a reboot is a power-cycle (you hold the power) or the self-reboot after an OTA commit. The serial tools in §6 (`esp_serial.py`, `staged_capture.py`) still work for a bench session on a data port — the standing path is the web shell.
 - **Serial port:** `/dev/ttyACM0` or `/dev/ttyACM1` — **it can swap on
   power-cycles** (`ls /dev/ttyACM*`; override with `ESP_SERIAL_PORT=...`).
   `monitor_port` in platformio.ini is stale.
@@ -140,7 +148,7 @@ commands above are rejected ("engine offline (provisioning mode)"). `prov`,
 
 ```bash
 P=/home/rao/.platformio/penv/bin
-$P/pio run -e waveshare_esp32_s3_zero --target upload
+$P/pio run -e waveshare_esp32_s3_zero --target upload   # bench/data-port only — the standing board is network-only: flash over OTA (§6b)
 $P/python tools/esp_serial.py boot 12       # listen — press RESET within the window
 $P/python tools/esp_serial.py cmd "on 1" 4
 ```
@@ -164,15 +172,36 @@ calls; on a denial, **stop and report**, don't retry verbatim.
   (per-frame table + fwd/seq summaries + the **relay-pair hunt** — same type/i2/seq
   seen with a flipped forward bit or 2 checksums = evidence of bulb re-broadcast).
 
-## 6b. SPA build + E2E (Phase 2)
+## 6b. Build → flash → verify (the standing flow)
 
-- **Build:** `cd frontend && npm run build` → `vite` inlines JS+CSS into one
-  `html/index.html`; `tools/build_spa.py` gzips it to `data/index.html.gz` +
-  writes `data/spa.version`. `pio run --target upload` / `uploadfs` flash
-  firmware + SPA. Board serves `data/index.html.gz` with `Content-Encoding: gzip`.
+The board is **network-only** (no host serial data link), so flashing is always
+over OTA — never `pio -t upload`/`uploadfs`. One build produces both artifacts, and
+the SPA is auto-built as part of the firmware build.
+
+1. **Build firmware + SPA.** `pio run -e waveshare_esp32_s3_zero` compiles
+   `.pio/build/waveshare_esp32_s3_zero/firmware.bin` **and** runs
+   [tools/build_spa.py](tools/build_spa.py) (a `buildprog`/`upload` pre-action):
+   `npm run build` (vite → `html/index.html`) → gzip → `data/index.html.gz` +
+   `data/spa.version`. The board serves it as `Content-Encoding: gzip`.
+2. **Package the SPA slot image.** `pio run -e waveshare_esp32_s3_zero -t buildfs`
+   → `.pio/build/waveshare_esp32_s3_zero/littlefs.bin`. It packs `data/` and does
+   NOT re-run build_spa, so run the firmware build (step 1) first.
+3. **Flash over OTA.** Each is a `POST` with the file's SHA-256 in `x-ota-sha256`
+   (the header is optional — the board skips the digest check if absent — but always
+   send it). The board reboots on each commit; wait for `http://brmesh/api/status`
+   to come back before the next:
+   ```bash
+   B=.pio/build/waveshare_esp32_s3_zero
+   curl -X POST http://brmesh/api/ota/firmware -H "x-ota-sha256: $(sha256sum $B/firmware.bin | cut -d' ' -f1)" --data-binary @$B/firmware.bin
+   # …wait for /api/status to return… then the SPA (skip the firmware line if only the SPA changed):
+   curl -X POST http://brmesh/api/ota/spa -H "x-ota-sha256: $(sha256sum $B/littlefs.bin | cut -d' ' -f1)" --data-binary @$B/littlefs.bin
+   ```
+4. **Verify.** `E2E_APP_URL=http://brmesh node frontend/e2e/smoke.mjs` — **15/15**
+   is the ship gate (what it checks, below).
 - **E2E:** `frontend/e2e/smoke.mjs` — puppeteer against the cached
   `chrome-headless-shell` (lora-relay's harness). Loads the SPA, asserts no
-  page/console errors + all 4 pages render + one light-toggle round-trip, then
+  page/console errors + all 5 pages render (Lights/Groups/Config/Console/Info) + one
+  light-toggle round-trip, then
   (with a registered bulb) exercises the P2.10 controls **end-to-end against
   the board**: colour-wheel drag → `believed_state.rgb`, white-LED CT slider →
   `believed_state.mode=ct`, and a refresh restoring believed state (no white
@@ -196,6 +225,13 @@ calls; on a denial, **stop and report**, don't retry verbatim.
   third-party lib), per [BRIDGE_PLAN.md](BRIDGE_PLAN.md)
   §7.2 — the `home-assistant-integration` lib is NOT used (classic per-component
   discovery). Do NOT re-introduce the build-flag split.
+- **OTA commit (this core): `esp_ota_end()` does NOT set the boot slot** — it only
+  validates the image. After it succeeds, call `esp_ota_set_boot_partition(part)`
+  explicitly, or the board flashes the other slot, reboots, and silently boots the
+  *old* partition (observed: flash `ota_1`, reboot, back on `ota_0`). See
+  [src/web/ApiOta.cpp](src/web/ApiOta.cpp). The first working OTA build must also be
+  flashed over serial (`pio -t upload`) — the running build's handler is what would
+  self-OTA the fix, so it can't bootstrap itself.
 - **Firmware version:** single source of truth is
   [src/FirmwareVersion.h](src/FirmwareVersion.h) (`FIRMWARE_VERSION` +
   `kBoardModel`, current release only — no changelog). Bump it there when a

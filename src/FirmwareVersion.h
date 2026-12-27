@@ -20,27 +20,25 @@
 //    - Commit once per phase; the version string is the contract.
 // ============================================================================
 
-#define FIRMWARE_VERSION  "1.6.0"
+#define FIRMWARE_VERSION  "1.7.0"
 
 #ifndef kBoardModel
 #define kBoardModel  "Waveshare ESP32-S3 Zero (ESP32-S3)"
 #endif
 
 // --- Current release --------------------------------------------------------
-// 1.5.4 — the HA "Scan" sensor now tracks the scan LIVE. A discovery/keying
-//         scan blocks the app loop for its whole window, so the periodic hub-
-//         state publish (every 30 s) could never land a "scanning" state — the
-//         sensor sat at "idle" through a live scan. MeshController now fires a
-//         scan-state callback at start and finish, and the bridge re-publishes
-//         the hub state at that transition, so HA flips to "scanning" the moment
-//         a scan begins (from HA, the SPA, or the console) and back to "idle"
-//         when it ends. (1.5.3: the REST API response builders emit cJSON trees
-//         (apiSendCJson) and the SPA Discovery section is a single "Scan now"
-//         button using the configured window — the same duration the HA "Start
-//         scan" button uses; 1.5.2: the discovery window is a single operator-
-//         configured NVS "scandur" value shared by every scan path, defaulting
-//         to 30 s; 1.5.1: soft "name already used by bulb #N" hint on the
-//         Lights rename field; 1.5.0: full cJSON JSON layer; 1.4.4: HA
-//         schema:"json" state; 1.4.3: live state re-assert; 1.4.2: full RGB+CT
-//         light.)
+// 1.7.0 — Group support. Group-level control: one FastCon broadcast frame to a
+//         group id drives every member bulb (0x43 on/off, 0x93 colour) instead
+//         of N per-bulb frames. Assignment: a per-bulb 0x21 to a gid — a bulb
+//         holds ONE gid (gid 1 = default, gid >= 2 = a named group, gid 0 = the
+//         wire-level unassign primitive; the UI keeps every light in a group).
+//         Named groups carry a believed state (on/brightness/rgb/ct), persisted
+//         in NVS, and are surfaced three ways: REST (/api/groups list / create /
+//         control / rename / delete / assign), a SPA Groups page (group control
+//         cards + a per-light membership dropdown), and console commands. The
+//         periodic resync is now group-aware (delta detection): a named group
+//         whose members all share one state re-asserts as a SINGLE group frame
+//         (one air slot for N bulbs); a diverged group — or the default bucket
+//         (gid 1) — falls back to per-bulb, so a bulb set individually is never
+//         clobbered (drainResyncGroups() re-verifies agreement right before TX).
 #endif // FIRMWARE_VERSION_H
